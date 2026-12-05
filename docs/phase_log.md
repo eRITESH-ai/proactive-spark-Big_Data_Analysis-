@@ -101,3 +101,35 @@ This log tracks every step taken across phases — including failures, root caus
    - **`wordcount small` (`cpu_contend` on `n2`, `spec=off`, `r02_v7`):** `10.713 s` workload (+49.5%); `n2` ran 4 tasks taking `7,834–7,891 ms` (vs Stage 4 median `730.5 ms`, `n1` max `1,578 ms`) — clear straggler tail.
    - **`wordcount small` (`cpu_contend` on `n2`, `spec=default`, `r03_v7`):** `7.119 s` workload (-33.5% vs `off`); Spark launched `4` speculative clones onto `n1` (`max 1,621 ms`), killing the 4 slow attempts on `n2` (`19.698 s` wasted task-seconds).
    - Also verified `sort small` (`40.800 s`, exit `0`) and `groupby small` (`12.741 s`, exit `0`).
+
+---
+
+## Phase 3 — Per-Node Telemetry Collector & HDFS/Parquet Pipeline (2026-12-05)
+
+### Steps Taken, Failures & Fixes
+
+1. **Installed telemetry dependencies & verified clock synchronization**
+   - **Action & Reasoning:** Added `requirements.txt` and installed `psutil 7.2.2` and `requests 2.34.2` into `~/bigdata/venv` via `uv`. Verified clock status via `telemetry/check_clock.sh` (`chronyc tracking`: Stratum 1 PHC0, `0.000000480 s` offset on single-node WSL2).
+   - **Outcome:** **Success.**
+
+2. **Built config-driven collector & Parquet ETL (`telemetry/config.py`, `telemetry/collector.py`, `telemetry/to_parquet.py`)**
+   - **Design & Reasoning:**
+     - `telemetry/config.py` loads `node_id` -> `(host, cpus, worker_port, worker_webui_port)` from `cluster/cluster.env` so nothing is hard-coded for pseudo-node vs two-laptop mode.
+     - `telemetry/collector.py` samples every `1.0 s`: per-core CPU (`user`, `system`, `iowait`, `steal`, `idle`, `busy`, `max_core_busy`) restricted to that node's assigned CPUs; system load/memory/disk/network deltas; subtree process metrics (Worker JVM + Executor JVM + Python child tasks); and Spark Worker/Driver REST API metrics (`spark_active_tasks`, `spark_completed_tasks_s`, `spark_gc_time_ms_s`, `spark_exec_mem_used_mb`, `spark_shuffle_read_mb_s`, `spark_shuffle_write_mb_s`).
+     - Integrated collectors into `experiments/run_experiment.sh` (pinned to `SYSTEM_CPUS` `8-15`, starting `PRE_LAUNCH_S=15` seconds before `spark-submit` so `W = 15-30 s` pre-launch windows exist for every task).
+     - `telemetry/to_parquet.py` loads raw HDFS JSONL (`hdfs:///telemetry/raw/dt=*/hour=*/node=*/*.jsonl`), deduplicates on `(node_id, ts_ms, run_tag)`, and writes partitioned Parquet to `hdfs:///telemetry/parquet/` partitioned by `(dt, hour, node_id)`.
+
+3. **Failure 1 (`task-297`, `r02_t1`): `1.0 s` sampling loop stalled `23 s` & missed entire Spark job**
+   - **What happened:** In `r02_t1` (`wall_s=78.421 s`, `workload_s=8.633 s`), the collector only wrote `19` samples and recorded `spark_active_tasks = 0` across all 19 samples, with a `23 s` timestamp gap (`09:48:41` -> `09:49:04`) right over the job.
+   - **Root cause:** `upload_every_s = 15.0` ran `hdfs dfs -put -f ...` synchronously inside the sampling loop, spawning a Hadoop CLI JVM every `15 s` that blocked sampling for `15–23 s`.
+   - **Fix & Reasoning:** Changed `--upload-every` default to `0.0` (upload to HDFS cleanly on exit) so the `1.0 s` loop does zero JVM spawns mid-run.
+
+4. **Failure 2 (`task-297`, `r01_t1` & `r02_t1`): `spark_ctx_involuntary_s` reported `0.0`**
+   - **Root cause:** `psutil.Process.num_ctx_switches()` on Linux reads `/proc/<pid>/status` only for the main thread (the JVM launcher thread sitting idle in `pthread_join`), missing all JVM worker/GC threads under `/proc/<pid>/task/*/status`.
+   - **Fix & Reasoning:** Replaced `num_ctx_switches()` with `_read_proc_ctx_switches()` reading `voluntary_ctxt_switches` and `nonvoluntary_ctxt_switches` across `/proc/<pid>/task/*/status`.
+
+5. **Success — Phase 3 Checkpoint Verified (`task-329`, `r03_t2` + Parquet ETL)**
+   - **`r03_t2` (`none`, `spec=off`):** Captured `54` samples on `n1` and `62` samples on `n2` at `1.0 s` cadence (`15` active-task samples on `n1`, `13` on `n2`), `avg_invol_ctx_s = 86.5 / 67.9` (peaking at `592.9 / 631.7` /s), `max_gc_ms_s = 415.8 / 764.0`, and `avg_spark_cpu = 118.0% / 96.5%`.
+   - **`r01_t1` (`cpu_contend` on `n2`):** Clearly separated `n2` (`avg_cpu_busy = 100.0%`, `avg_spark_cpu = 31.6%`, `max_gc_ms_s = 2271.6`) from `n1` (`avg_cpu_busy = 15.6%`, `avg_spark_cpu = 57.8%`, `max_gc_ms_s = 209.9`).
+   - **Parquet ETL:** `telemetry/to_parquet.py` wrote `263` deduplicated rows into `hdfs:///telemetry/parquet/dt=2026-12-05/hour=09/node_id={n1,n2}/`.
+
