@@ -1,0 +1,103 @@
+# Phase-by-Phase Engineering Log (Decisions, Failures, Fixes & Results)
+
+This log tracks every step taken across phases — including failures, root causes, fixes, reasoning, and verified checkpoints. Updated after every phase/milestone.
+
+---
+
+## Phase 0 — Environment & Workspace Decisions (2026-12-05)
+
+### Steps Taken & Reasoning
+
+1. **Cloned repository and imported handoff specifications (`AGENTS.md`, `docs/plan.md`)**
+   - **Action:** Cloned `eRITESH-ai/proactive-spark-Big_Data_Analysis-` and placed `AGENTS.md` at the repo root and `plan.md` under `docs/`.
+   - **Reasoning:** Keeps fixed design decisions (run-level split, pre-launch telemetry window, cost-aware rule, baselines) and repo structure consistent across sessions.
+   - **Outcome:** **Success.**
+
+2. **Moved active project directory out of OneDrive to `C:\Capstone-Project`**
+   - **Action:** Copied the workspace from `OneDrive\...\Capstone-Project` to `C:\Capstone-Project\proactive-spark-Big_Data_Analysis-`, while keeping Hadoop/Spark binaries, Python venv, and HDFS data under `~/bigdata/` on WSL2 ext4.
+   - **Reasoning:** OneDrive sync causes file-locking and Windows 9P (`/mnt/c`) is slow for HDFS block storage and Spark shuffle/local I/O. Keeping code on `C:\Capstone-Project` and runtime storage on WSL2 ext4 avoids both issues.
+   - **Outcome:** **Success.**
+
+3. **Raised WSL2 RAM limit from `7 GiB` to `11 GB`**
+   - **Problem found:** Host has `15.31 GB` RAM, so WSL2 defaulted to 50% (`7 GiB`, `6 GiB` available), which would OOM/swap when running two Spark Workers, NameNode, DataNode, Spark Driver, and OS together.
+   - **Action & Reasoning:** Created `C:\Users\18SS0\.wslconfig` with `memory=11GB` and ran `wsl --shutdown`. Leaves ~4.3 GB for Windows while giving Spark + HDFS enough headroom.
+   - **Outcome:** **Success.** `free -g` in Ubuntu confirmed `10` GiB RAM + `3` GiB swap.
+
+4. **Audited physical CPU topology (`lscpu -e`) for pseudo-node core pinning**
+   - **Action & Reasoning:** Inspected `lscpu -e` on Ryzen 7 7735HS (8 physical cores / 16 logical threads). Confirmed consecutive pairs `(0,1)`, `(2,3)`, `(4,5)`, `(6,7)` are SMT siblings sharing physical cores `0..3`. Assigned `0-3` (physical cores `0–1`) to pseudo-node `n1`, `4-7` (physical cores `2–3`) to pseudo-node `n2`, and `8-15` (physical cores `4–7`) to OS/HDFS/Spark Master/Driver/collector in `cluster/cluster.env`.
+   - **Why:** If `n1` and `n2` shared SMT siblings on the same physical core, `stress-ng` on `n2` would steal execution pipelines from `n1`. Leaving `8-15` free prevents interference on `n2` from starving HDFS or the Driver.
+   - **Outcome:** **Success.**
+
+5. **Aligned Java 11 and Python 3.11 without breaking Ubuntu 26.04**
+   - **Problem found:** WSL2 Ubuntu 26.04 had OpenJDK `17.0.21.1` and system Python `3.14.4` (and Ubuntu 26.04 apt repos do not carry `python3.11` / `python3.10`). PySpark 3.5.x is not safe on Python 3.14, and removing `/usr/bin/python3` breaks Ubuntu's `apt`.
+   - **Action & Reasoning:** User installed `openjdk-11-jdk` (`11.0.33.1`) and purged `openjdk-17-*`. Installed `uv 0.13.13` in user space (`~/.local/bin`) and standalone `Python 3.11.18` (`~/bigdata/venv`) for Spark/ML without touching system Python.
+   - **Outcome:** **Success.**
+
+---
+
+## Phase 1 — HDFS & Spark 3.5.5 Two-Pseudo-Node Cluster (2026-12-05)
+
+### Steps Taken, Failures & Fixes
+
+1. **Detected bytecode mismatch in pre-existing Hadoop `3.5.0`**
+   - **Failure/Risk caught:** Found an older `/usr/local/hadoop` (`3.5.0`) installation with `~/.bashrc` and `hadoop-env.sh` pointing `JAVA_HOME` to removed Java 17. Inspecting `hadoop-common-3.5.0.jar` with `javap` showed `major version: 61` (Java 17 bytecode), which cannot run under Java 11 (`UnsupportedClassVersionError`).
+   - **Action & Reasoning:** Installed **Hadoop 3.3.6** in `~/bigdata/hadoop-3.3.6` (matches `AGENTS.md` and Spark 3.5's bundled Hadoop 3.3 client jars), removed user-owned `~/hadoopdata` and `~/downloads/hadoop-3.5.0.tar.gz`, and updated `~/.bashrc`. (`/usr/local/hadoop` is root-owned and left for `sudo rm -rf /usr/local/hadoop`.)
+   - **Outcome:** **Success.**
+
+2. **Configured and verified HDFS (`cluster/cluster.env`, `cluster/setup_hdfs.sh`, `cluster/hdfs.sh`)**
+   - **Action & Reasoning:** Single-sourced all paths/ports/cores in `cluster/cluster.env`; configured `fs.defaultFS=hdfs://localhost:9000`, `dfs.replication=1`, `dfs.blocksize=67108864` (64 MB), formatted NameNode in `~/bigdata/hdfs/`, and pinned `NameNode` + `DataNode` to `8-15`.
+   - **Outcome (Checkpoint 1):** **Success.** `jps` showed `NameNode` + `DataNode`, `hdfs dfsadmin -report` showed 1 live DataNode, `/spark-logs` created, and `hdfs fsck / -files -blocks -locations` reported `Status: HEALTHY`.
+
+3. **Failure — Spark smoke test failed with HDFS `Connection refused` (`task-116`)**
+   - **What happened:** After installing `spark-3.5.5-bin-hadoop3` and `pyspark==3.5.5` (`cluster/setup_spark.sh`, `cluster/spark.sh`, `cluster/smoke_test.py`), Spark Master and both Workers (`localhost:7078` and `localhost:7079`) started cleanly, but `smoke_test.py` failed on `EventLogFileWriter` with `Connection refused` to `localhost:9000`.
+   - **Root cause:** WSL2 automatically suspends/stops background daemons when no interactive WSL terminal remains open between runs, so HDFS `NameNode`/`DataNode` from Checkpoint 1 had stopped. Spark also logged a warning resolving hostname `VilasithPC` (`127.0.1.1`) to `10.255.255.254`.
+   - **Fix & Reasoning:** Added `SPARK_LOCAL_IP="127.0.0.1"` in `cluster.env`/`spark-env.sh` and made scripts check `jps` and start HDFS (`hdfs.sh start` + `safemode wait`) before starting Spark jobs.
+   - **Outcome (Checkpoint 2, `task-121`):** **Success.** `smoke_test.py` (`app-20261205072727-0001`) ran 16 tasks — **8 tasks on `cpus=0-3` (`n1`)** and **8 tasks on `cpus=4-7` (`n2`)** verified via `/proc/<pid>/status` (`Cpus_allowed_list`) — and wrote `/spark-logs/app-20261205072727-0001` (`152,236` bytes) to HDFS.
+
+---
+
+## Phase 2 — Uniform Workloads, Runner, Interference & Go/No-Go (2026-12-05)
+
+### Steps Taken, Failures & Fixes
+
+1. **Built Phase 2 pipeline & installed `stress-ng 0.20.01`**
+   - **Files:** `.gitignore`, `experiments/generate_data.py` (uniform Parquet inputs for `wordcount`, `sort`, `groupby`), `experiments/workloads.py` (AQE disabled via `spark.sql.adaptive.enabled=false` to keep partition/stage counts deterministic), `experiments/interference.sh` (`stress-ng` pinned to target node CPUs), `experiments/run_experiment.sh`, and `experiments/inspect_run.py`.
+   - **Reasoning:** Uniform inputs prevent data skew from masquerading as node stragglers; disabling AQE ensures clean apples-to-apples stage comparison and valid replay traces later.
+
+2. **Failure 1 (`task-155`): `SparkSession.range(..., numSlices=...)` `TypeError`**
+   - **Root cause:** Passed `numSlices` (the `sc.parallelize` keyword) instead of `numPartitions` to `spark.range(...)` in `generate_data.py` (and fixed `F.cast` -> `F.col(...).cast(...)`).
+   - **Fix:** Updated to `numPartitions=num_parts`.
+
+3. **Failure 2 (`task-160`, `r01–r03`): Default speculation launched `0` backup tasks & map coalescing**
+   - **What happened:** Under `cpu_heavy` on `n2`, Spark logged `Marking task ... (on localhost) as speculatable`, yet launched **0 speculative tasks** (`workload_s`: `53.76s` off vs `54.18s` default). Also, Stage 1 had only 4–8 map tasks instead of 24.
+   - **Root causes:**
+     1. Spark refuses to schedule a speculative attempt on the **same host** (`localhost`) as a running attempt; both pseudo-node workers were bound to `--host localhost`.
+     2. Default `spark.sql.files.maxPartitionBytes` (128 MB) coalesced the 24 uniform `~895 KB` Parquet files into 4–8 map splits.
+   - **Fix & Reasoning:**
+     - Assigned distinct loopback IPs in `cluster/cluster.env`: `NODE1_HOST="127.0.0.1"` (`n1`) and `NODE2_HOST="127.0.0.2"` (`n2`, verified via `ping` on `lo`).
+     - Updated `experiments/inspect_run.py` to map Executor IDs to `node_id` via `Log Urls` (`:8081` vs `:8082`), because Spark assigns Executor ID `0`/`1` dynamically by registration order.
+   - **Outcome:** With `127.0.0.1` vs `127.0.0.2`, Spark default speculation immediately launched 4 speculative tasks onto `n1`, cutting `wordcount` runtime from `45.811 s` (`off`) to `24.290 s` (`default`).
+
+4. **Failure 3 (`task-178`, `r01_v2–r03_v2`): Artificial skew from `maxPartitionBytes=512 KB`**
+   - **What happened:** Clean run `r01_v2` had `48` Stage 1 tasks instead of `24`, with `8` tasks taking `9–17 s` and the rest `< 1 s`.
+   - **Root cause:** Each Parquet part file is `~895 KB` with a single row group. Setting `maxPartitionBytes=524288` (`512 KB`) split every file into two partitions: one full partition (`0–512 KB`, reading all 25,000 rows) and one empty partition (`512–895 KB`, reading 0 rows).
+   - **Fix & Reasoning:** Set both `spark.sql.files.maxPartitionBytes` and `spark.sql.files.openCostInBytes` to `16777216` (`16 MB`) in `experiments/workloads.py`. Since each file is `< 16 MB` and `file_size + openCost > 16 MB`, Spark creates **exactly 1 task per Parquet file** with zero splitting and zero coalescing.
+
+5. **Failure 4 (`task-188` & `task-209`, `v3/r01`): Clean-run JVM/Janino cold-start tail (`9.78 s` / `16.89 s`)**
+   - **What happened:** Even with 24 uniform files, the first wave of 4 tasks on each fresh executor JVM paid ~8–15s for Parquet vectorized decoding + Janino Catalyst codegen warmup (`r01_v3` Stage 1 `median=1,049 ms`, `max=9,784 ms`; `groupby` `r01` `median=2,839 ms`, `max=16,887 ms`). Left unfixed, `> 1.5x` clean baseline would mislabel JIT warmup tasks as stragglers.
+   - **Fix & Reasoning:** Added `warmup_executors` in `experiments/workloads.py` (reads a cached 8-partition `/datasets/_warmup` Parquet table with `sha2` + `groupBy` tagged `warmup`, excluded from `inspect_run.py` stats).
+   - **Outcome:** Clean-run task durations tightened sharply:
+     - `wordcount small` (`r01_v6`): `7.816 s` total; `n2` max `1,918 ms` (36 tasks), `n1` max `2,026 ms` (37 tasks); Stage 4 `median=1,367 ms`, `max=2,026 ms` (`1.48x` median).
+     - `groupby small` (`r01_v5`): `12.741 s` total; `n2` max `3,955 ms` (26 tasks), `n1` max `3,740 ms` (23 tasks).
+
+6. **Failure 5 (`task-237` & `task-242`, `v6`): Interference strength & `minRegisteredResourcesRatio=0.0`**
+   - **What happened:**
+     - Under `cpu_heavy` (`stress-ng --cpu 8`), `wordcount small` took `7.978 s` (`off`) vs `7.627 s` (`default`), because `n2`'s 4 tasks finished in `4.59 s` before `n1` finished its 20 tasks (~`7 s`).
+     - Switching to `cpu_contend` (`stress-ng --cpu 16 --cpu-method matrixprod`) slowed `n2`'s JVM startup enough that Spark started and finished the entire job on `n1` alone (`73` tasks on `n1`, **`0` on `n2`**) because `spark.scheduler.minRegisteredResourcesRatio` defaults to `0.0`.
+   - **Fix & Reasoning:** Added `spark.scheduler.minRegisteredResourcesRatio 1.0` and `spark.scheduler.maxRegisteredResourcesWaitingTime 60s` to `cluster/setup_spark.sh` (`spark-defaults.conf`) so the Driver waits for both `n1` and `n2` executors before scheduling Stage 0.
+
+7. **Success — Final Phase 2 Go/No-Go Checkpoint Passed (`task-256`, `v7`)**
+   - **`wordcount small` (`none`, `spec=off`, `r01_v7`):** `7.168 s` workload (`n1`: 33 tasks, max `2,320 ms`; `n2`: 40 tasks, max `2,369 ms`).
+   - **`wordcount small` (`cpu_contend` on `n2`, `spec=off`, `r02_v7`):** `10.713 s` workload (+49.5%); `n2` ran 4 tasks taking `7,834–7,891 ms` (vs Stage 4 median `730.5 ms`, `n1` max `1,578 ms`) — clear straggler tail.
+   - **`wordcount small` (`cpu_contend` on `n2`, `spec=default`, `r03_v7`):** `7.119 s` workload (-33.5% vs `off`); Spark launched `4` speculative clones onto `n1` (`max 1,621 ms`), killing the 4 slow attempts on `n2` (`19.698 s` wasted task-seconds).
+   - Also verified `sort small` (`40.800 s`, exit `0`) and `groupby small` (`12.741 s`, exit `0`).
