@@ -128,8 +128,8 @@ This log tracks every step taken across phases — including failures, root caus
    - **Root cause:** `psutil.Process.num_ctx_switches()` on Linux reads `/proc/<pid>/status` only for the main thread (the JVM launcher thread sitting idle in `pthread_join`), missing all JVM worker/GC threads under `/proc/<pid>/task/*/status`.
    - **Fix & Reasoning:** Replaced `num_ctx_switches()` with `_read_proc_ctx_switches()` reading `voluntary_ctxt_switches` and `nonvoluntary_ctxt_switches` across `/proc/<pid>/task/*/status`.
 
-5. **Success — Phase 3 Checkpoint Verified (`task-329`, `r03_t2` + Parquet ETL)**
-   - **`r03_t2` (`none`, `spec=off`):** Captured `54` samples on `n1` and `62` samples on `n2` at `1.0 s` cadence (`15` active-task samples on `n1`, `13` on `n2`), `avg_invol_ctx_s = 86.5 / 67.9` (peaking at `592.9 / 631.7` /s), `max_gc_ms_s = 415.8 / 764.0`, and `avg_spark_cpu = 118.0% / 96.5%`.
-   - **`r01_t1` (`cpu_contend` on `n2`):** Clearly separated `n2` (`avg_cpu_busy = 100.0%`, `avg_spark_cpu = 31.6%`, `max_gc_ms_s = 2271.6`) from `n1` (`avg_cpu_busy = 15.6%`, `avg_spark_cpu = 57.8%`, `max_gc_ms_s = 209.9`).
-   - **Parquet ETL:** `telemetry/to_parquet.py` wrote `263` deduplicated rows into `hdfs:///telemetry/parquet/dt=2026-12-05/hour=09/node_id={n1,n2}/`.
+5. **Success — Phase 3 Checkpoint Verified (`task-339`, `r01_t2`, `r02_t2` + Parquet ETL)**
+   - **`r01_t2` (`none`, `spec=off`, `workload_s=6.581 s`):** Captured `54` samples over `53.0 s` on `n1` and `62` samples over `61.0 s` on `n2` (exact `1.00 Hz`), `max_active_tasks = 5` on both, `avg_cpu_busy = 29.0% / 24.7%`, `avg_spark_cpu = 112.5% / 95.7%`, `avg_invol_ctx_s = 80.6 / 66.3`, `max_gc_ms_s = 354.9 / 423.8`.
+   - **`r02_t2` (`cpu_contend` on `n2`, `spec=off`, `workload_s=11.580 s`):** Captured `115` samples over `114.0 s` on `n1` and `125` samples over `124.0 s` on `n2` (exact `1.00 Hz`). Pre-launch (`has_active_tasks=false`): `n2` showed `100.0%` `cpu_busy` vs `19.4%` `spark_proc_cpu` (`40.3/s` involuntary ctx switches), while `n1` showed `9.2%` `cpu_busy`. In-job (`has_active_tasks=true`): `n1` got `263.1%` `spark_proc_cpu` vs `64.5%` on `n2`, and `n2` hit `max_gc_ms_s = 2,119.5` vs `443.9` on `n1`.
+   - **Parquet ETL:** `telemetry/to_parquet.py` wrote `356` deduplicated rows into `hdfs:///telemetry/parquet/dt=2026-12-05/hour=10/node_id={n1,n2}/`.
 
