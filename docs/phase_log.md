@@ -133,3 +133,40 @@ This log tracks every step taken across phases — including failures, root caus
    - **`r02_t2` (`cpu_contend` on `n2`, `spec=off`, `workload_s=11.580 s`):** Captured `115` samples over `114.0 s` on `n1` and `125` samples over `124.0 s` on `n2` (exact `1.00 Hz`). Pre-launch (`has_active_tasks=false`): `n2` showed `100.0%` `cpu_busy` vs `19.4%` `spark_proc_cpu` (`40.3/s` involuntary ctx switches), while `n1` showed `9.2%` `cpu_busy`. In-job (`has_active_tasks=true`): `n1` got `263.1%` `spark_proc_cpu` vs `64.5%` on `n2`, and `n2` hit `max_gc_ms_s = 2,119.5` vs `443.9` on `n1`.
    - **Parquet ETL:** `telemetry/to_parquet.py` wrote `356` deduplicated rows into `hdfs:///telemetry/parquet/dt=2026-12-05/hour=10/node_id={n1,n2}/`.
 
+---
+
+## Phase 4 — Task Dataset Construction, Pre-Launch Join & Run-Level Split (2026-12-05)
+
+### Steps Taken, Failures & Fixes
+
+1. **Built `model/build_dataset.py` and installed ML data dependencies**
+   - **Action & Reasoning:** Installed `pandas 3.1.2`, `pyarrow 26.0.1`, and `scikit-learn 1.9.1` into `~/bigdata/venv` (`requirements.txt`). Implemented `model/build_dataset.py` to:
+     1. Parse HDFS Spark event logs excluding `warmup` stages and mapping `Executor ID` -> `node_id` via `Log Urls` + `cluster.env`.
+     2. Order stages deterministically by `stage_idx` within each workload (since `Stage ID` shifts depending on whether `_warmup` was created).
+     3. Compute pre-launch scheduler state at `t0 = launch_time_ms` (`stage_progress_at_t0`, `evlog_active_tasks_node_at_t0`, `evlog_active_tasks_other_at_t0`) strictly using `launch < t0` / `finish <= t0`.
+     4. Impute `bytes_total` on killed speculative attempts with the stage's non-killed median (prevents partial-read byte leakage).
+     5. Join strictly pre-launch telemetry `[t0 - 15s, t0]` (and short `[t0 - 5s, t0]`) for both the target node (`w15_*`) and the sibling node (`other_w15_*`, needed for Phase 6 clone duration estimation).
+     6. Split strictly by `run_tag` (`train` / `val` / `test`) with assertions verifying zero run overlap, then compute clean-run normalized straggler labels (`slowdown_ratio > 1.5`) using **only clean `train` runs** for `clean_baseline_ms` and `clean_median_bytes`.
+
+2. **Dry-run catch (`task-374`): short `0.9 s` clean tasks caused Wave-1 JIT false stragglers**
+   - **What happened:** On the 2-run dry-run (`146` tasks, `0` dropped), `r01_t2` clean Stage 1 had 8/24 tasks at `~1.9–2.1 s` vs median `0.90 s` (`2.1–2.3x > 1.5x`) due to Wave-1 Parquet/split/explode overhead on very short tasks. Also `_warmup` (`160k` rows) took ~80 s under `cpu_contend`.
+   - **Fix & Reasoning:** Increased steady compute in `experiments/workloads.py` (4 `sha2` rounds in `wordcount`, 3 in `groupby`) and shrank cached `_warmup_16k` to `16,000` rows. Verified clean `wordcount` (`r00_cal`) balanced across `n1` (`max 2,445 ms`, `38` tasks) and `n2` (`max 2,814 ms`, `35` tasks).
+
+3. **Multi-run dataset grid (`experiments/collect_dataset_runs.sh`) & restart recovery**
+   - **Design & Reasoning:** Defined a 25-run balanced grid across all 3 workloads (`wordcount`, `sort`, `groupby`), targeting **both `n1` and `n2`** (so the model cannot cheat by memorizing `node_id == n2`), across `none`, `cpu_light`, `cpu_medium`, `cpu_heavy`, and `cpu_contend`, plus 3 `spec=default` runs held out in `test` for Phase 6 replay validation.
+   - **Interruption & Fix:** A server restart after 24/25 runs stopped `task-389`. Updated `collect_dataset_runs.sh` to skip runs whose `data/runs/<tag>.json` already had `exit_code: 0`, cleaned partial telemetry for the 25th run, and finished run 25 + `telemetry/to_parquet.py` + `model/build_dataset.py` (`task-404`).
+
+4. **Success — Phase 4 Dataset & Leakage Audit Verified**
+   - **Telemetry Parquet:** `4,259` rows written to `hdfs://localhost:9000/telemetry/parquet`.
+   - **Task Dataset (`data/dataset/tasks_dataset.parquet`):** `1,837` tasks × `116` columns across `25` runs (`0` dropped for missing telemetry; `min w15_sample_count = 14`, `median = 15.0`).
+   - **Zero-leakage & split checks:**
+     - `max(w15_max_telem_ts_ms - launch_time_ms) = -2 ms`
+     - `max(other_w15_max_telem_ts_ms - launch_time_ms) = -1 ms`
+     - Run overlap across `train` / `val` / `test`: `0`
+   - **Run-level splits:**
+     - `train`: `11` runs, `779` tasks, `141` stragglers (`18.10%`)
+     - `val`: `6` runs, `438` tasks, `103` stragglers (`23.52%`)
+     - `test`: `8` runs, `620` tasks, `86` stragglers (`13.87%`)
+   - **Signal separation (non-killed tasks):** Target node under `cpu_contend` had `96.6%` stragglers (`6.72x` median slowdown, `w15_non_spark_cpu_proxy = 83.64%`), `cpu_heavy` `95.8%` (`4.46x`, `73.28%`), `cpu_medium` `75.3%` (`1.97x`, `57.62%`), `cpu_light` `91.7%` (`2.03x`, `54.64%`), vs non-target nodes `5.9%–17.5%` (`0.56–0.99x`, `0.53–1.94%`).
+
+
