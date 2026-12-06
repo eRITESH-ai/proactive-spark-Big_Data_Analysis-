@@ -235,6 +235,36 @@ This log tracks every step taken across phases — including failures, root caus
      - **`proposed_tail` ($\lambda = 0.25$):** **`mean = 8.427 s`** (`P95 = 10.553 s`), `total_wasted = 64.073 s` (`9.807 s` mean on interfered runs vs `10.103 s` reactive / `10.635 s` `no_spec`)
      - **`proposed_tail` ($\lambda = 3.00$):** `mean = 8.766 s`, **`total_wasted = 2.513 s`** (94% waste reduction vs `spark_default` while still faster than `no_spec`)
 
+---
+
+## Phase 8 — Frozen Multi-Repetition Grid, Significance Tests, Figures & Report (2026-12-06)
+
+### Steps Taken & Results
+
+1. **Collected 27-run frozen held-out evaluation grid (`experiments/collect_eval_grid.sh`)**
+   - **Design & Reasoning:** To evaluate mean ± spread and paired statistical significance without touching training or validation data, froze `best_predictor.joblib`, `duration_models.joblib`, and `clean_baselines.json`, then collected `27` fresh `spec=off` runs (`wordcount`, `sort`, `groupby` × `{none, cpu_heavy, cpu_contend}` on `n2` × `3` repetitions `r01_p8..r03_p8`, `1,971` non-killed tasks, `284` stragglers, `14.41%` straggler rate).
+   - **Outcome:** All `27/27` runs completed with `exit_code = 0`, zero overlap with `train`/`val`, zero missing telemetry, and `max(telem_ts - t0) <= 0` verified by `policy/eval_phase8.py`.
+
+2. **Frozen predictor & duration estimator verification (`policy/eval_phase8.py`)**
+   - **Classifier on 27 unseen runs:**
+     - `baseline_cpu_busy_thr`: ROC-AUC `0.6375`, PR-AUC `0.4863`, F1 `0.4541`, Brier `0.2647`.
+     - `baseline_non_spark_cpu_thr`: ROC-AUC `0.6349`, PR-AUC `0.4719`, F1 `0.4541`, Brier `0.1024`.
+     - `xgb_full` (frozen): **ROC-AUC `0.9015`**, **PR-AUC `0.7694`**, **F1 `0.6932`**, **Brier `0.0630`** (`Precision = 0.7500`, `Recall = 0.6444`).
+   - **Duration estimator on 27 unseen runs:** `ratio_mae = 0.2522`, `duration_mae = 165.8 ms`, **`R² = 0.9536`**.
+
+3. **Multi-repetition replay & paired significance tests (`policy/eval_phase8.py`)**
+   - **All `27` runs (`9` clean + `18` interfered):**
+     - `no_spec`: `8.646 ± 1.905 s` (`P95 = 11.556 s`), `0.000 s` wasted.
+     - Reactive baselines: `spark_default` (`7.911 ± 1.353 s`, `265.340 s` total waste), `spark_tuned` (`7.909 ± 1.337 s`, `264.815 s`), `base_paper` (`7.915 ± 1.350 s`, `260.738 s`), `cbase_reactive` (`7.912 ± 1.353 s`, `261.509 s`).
+     - `proposed_lam_1.50`: **`7.805 ± 1.351 s`** (`7.975 ± 1.144 s` on `18` interfered runs), **`245.029 s` total waste** (`0.000 s` on clean runs). Paired Wilcoxon job-time tests: `p = 0.000438` vs `no_spec`, `0.004853` vs `spark_default` & `cbase_reactive`, `0.004184` vs `base_paper`, `0.011322` vs `spark_tuned` (on interfered runs `p <= 0.0016` vs all 5 baselines).
+     - `proposed_lam_2.00`: `7.849 ± 1.375 s` (`p <= 0.0352` vs all baselines except `spark_tuned` `0.0615`; `p <= 0.0151` on interfered runs vs all 5), **`226.677 s` total waste** (`-14.6%` vs `spark_default`).
+     - `proposed_lam_3.00`: `8.579 ± 1.867 s`, **`33.631 s` total waste** (`-87.3%` vs `spark_default`).
+
+4. **Generated figures & final report (`report/make_figures.py`, `report/final_report.md`)**
+   - Installed `matplotlib 3.11.2`, generated 4 charts in `report/figures/` (`pareto_lambda_sweep.png`, `predictor_roc_pr.png`, `workload_breakdown.png`, `replay_validation.png`), visually inspected them, and adjusted Pareto annotation offsets + zero-clamped waste y-axis to eliminate label overlap.
+   - Wrote final technical report in `report/final_report.md`.
+
+
 
 
 
