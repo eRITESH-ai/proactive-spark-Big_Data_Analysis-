@@ -169,4 +169,31 @@ This log tracks every step taken across phases — including failures, root caus
      - `test`: `8` runs, `620` tasks, `86` stragglers (`13.87%`)
    - **Signal separation (non-killed tasks):** Target node under `cpu_contend` had `96.6%` stragglers (`6.72x` median slowdown, `w15_non_spark_cpu_proxy = 83.64%`), `cpu_heavy` `95.8%` (`4.46x`, `73.28%`), `cpu_medium` `75.3%` (`1.97x`, `57.62%`), `cpu_light` `91.7%` (`2.03x`, `54.64%`), vs non-target nodes `5.9%–17.5%` (`0.56–0.99x`, `0.53–1.94%`).
 
+---
+
+## Phase 5 — Straggler Predictor (Baselines, Ablation & XGBoost) (2026-12-06)
+
+### Steps Taken, Failures & Fixes
+
+1. **Installed GBDT dependencies (`xgboost 3.2.0`, `lightgbm 4.7.0`, `joblib`) & hit `libgomp.so.1` system-library gap**
+   - **What happened (`task-425`):** `xgboost` imported cleanly, while `lightgbm` raised `OSError: libgomp.so.1: cannot open shared object file` because Ubuntu 26.04 minimal WSL2 lacks `libgomp1`.
+   - **Action & Reasoning:** Kept `scikit-learn`'s `HistGradientBoostingClassifier` + `XGBoost` active and handled `lightgbm` gracefully as an optional model (noting `sudo apt-get install -y libgomp1` enables it without modifying system packages silently).
+
+2. **Enforced strict pre-launch feature allow-list (`model/features.py`)**
+   - **Design & Reasoning:** Used an explicit allow-list (`36` pre-launch node telemetry metrics + `11` pre-launch scheduler/task numerics + one-hot `workload` and `locality`). Explicitly excluded `node_id` (so the model cannot memorize `n1` vs `n2`), `interference`, `target_node`, `speculation`, `run_id`, and all post-launch outcome columns (`duration_ms`, `killed`, `failed`, `end_reason`, `clean_baseline_ms`).
+   - Trained/evaluated on completed attempts (`killed == 0`, `failed == 0`): `train=779` (`141` stragglers), `val=438` (`103` stragglers), `test=608` (`74` stragglers; `test_spec_off=389` / `68` stragglers).
+
+3. **Trained baselines, ablation (`telemetry-only` vs `full`), and tuned `xgb_full` strictly on `val`**
+   - **Held-out `test` results (all non-killed `test` / `test_spec_off`):**
+     - `baseline_cpu_busy_thr`: ROC-AUC `0.5236` (`0.5043`), PR-AUC `0.3208` (`0.3402`), F1 `0.2391` (`0.2143`), Brier `0.3002` — fails because clean Spark load also pushes CPU busy high.
+     - `baseline_non_spark_cpu_thr`: ROC-AUC `0.5755` (`0.7000`), PR-AUC `0.3558` (`0.5194`), F1 `0.2588` (`0.2338`, Recall `0.1486`) — catches external CPU contention but misses Spark-load/GC/Wave-1 stragglers.
+     - `logreg_full`: ROC-AUC `0.7067` (`0.6791`), PR-AUC `0.5567` (`0.5567`), F1 `0.5354` (`0.5133`), Brier `0.0765`.
+     - `xgb_telemetry_only`: ROC-AUC `0.8483` (`0.7852`), PR-AUC `0.6124` (`0.6105`), F1 `0.6000` (`0.6000`), Brier `0.0724`.
+     - `hist_gbdt_full`: ROC-AUC `0.8431` (`0.8404`), PR-AUC `0.6687` (`0.7157`), F1 `0.5379` (`0.5667`), Brier `0.0797`.
+     - `xgb_full` (`max_depth=3`, `min_child_weight=3`, `reg_lambda=1.0`, `best_iteration=63`): **ROC-AUC `0.8445` (`0.8469`), PR-AUC `0.6386` (`0.6942`), F1 `0.6000` (`0.6047` at `0.5`), Brier `0.0719` (`0.0953`)**, batch inference **`21.67 µs/task`**.
+   - **Top features & error analysis (`task-441`):**
+     - Top two features were `w15_non_spark_cpu_proxy` (`0.1544`) and `evlog_active_tasks_node_at_t0` (`0.1285`), directly confirming active-task confound control.
+     - On held-out `test` runs, `xgb_full` achieved **`11/11` (`100%`) recall** on degraded `cpu_contend` target-node tasks (`mean_prob = 0.861`, `med_prob = 0.936`), `12/17` on non-target stragglers during interference, and `16/46` on clean-run slow tasks. Saved `data/models/best_predictor.joblib` and `data/models/predictions.parquet`.
+
+
 
