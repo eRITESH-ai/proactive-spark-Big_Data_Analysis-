@@ -195,5 +195,46 @@ This log tracks every step taken across phases — including failures, root caus
      - Top two features were `w15_non_spark_cpu_proxy` (`0.1544`) and `evlog_active_tasks_node_at_t0` (`0.1285`), directly confirming active-task confound control.
      - On held-out `test` runs, `xgb_full` achieved **`11/11` (`100%`) recall** on degraded `cpu_contend` target-node tasks (`mean_prob = 0.861`, `med_prob = 0.936`), `12/17` on non-target stragglers during interference, and `16/46` on clean-run slow tasks. Saved `data/models/best_predictor.joblib` and `data/models/predictions.parquet`.
 
+---
+
+## Phase 6 — Duration Estimator, Cost-Aware Rule, Replay Simulator & λ Sweep (2026-12-06)
+
+### Steps Taken, Failures & Fixes
+
+1. **Built `policy/duration_model.py`**
+   - **Design & Reasoning:** Trained two `XGBRegressor` models strictly on `train` (tuned on `val`):
+     - `general_reg` predicting $\log(\text{slowdown\_ratio})$ across all completed attempts so scale-invariant slowdown multiplies cleanly by `clean_baseline_ms * norm_factor`.
+     - `strag_reg` trained on `train` stragglers (`slowdown_ratio` floored at `1.5x`) to estimate $E[D_{\text{straggler}}(t, n)]$.
+     - Evaluated sibling-node clone duration $E[D_{\text{clone}}(t, n_{\text{other}})]$ using `other_w15_*` telemetry and `evlog_active_tasks_other_at_t0` (strictly `<= t0`).
+   - **Observed Accuracy:**
+     - `val`: `ratio_mae = 0.2364`, `duration_mae = 139.4 ms`, **`R² = 0.9611`**.
+     - `test`: `ratio_mae = 0.3201`, `duration_mae = 204.1 ms`, **`R² = 0.8972`**.
+
+2. **Built trace-driven replay simulator (`policy/replay_sim.py`) & caught 2 simulator bugs**
+   - **Counterfactual design:** To avoid circular "model grading itself" bias, simulator ground-truth task execution times come **only** from observed trace durations (recorded `duration_ms` on original node, empirical stage median `norm_duration_ms * norm_factor` on `other_node`), never from `duration_model`.
+   - **Failure 1 (`task-465`): Node-mismatch & kill-requeue thrashing in `immediate` mode**
+     - *What happened:* `proposed_proactive` ran slower (`13.025 s` vs `10.635 s` `no_spec` on interfered runs) and spawned `72` clones across 5 runs.
+     - *Root causes:* (a) `proactive_approved` used `orig_node`'s telemetry even when `n2` counterfactually pulled a task originally recorded on `n1`; (b) killing `n2`'s slow tasks immediately freed `n2` slots to pull *more* `pending` tasks, which `n1` then cloned again in a loop.
+   - **Failure 2 (`task-476`): Double-node gating deadlock (`inf` makespan at $\lambda = 0.05, 0.15$)**
+     - *Root cause:* In `immediate_gate`, both `n1` and `n2` were added to `gated_nodes` at low $\lambda$, stranding `pending` tasks.
+   - **Fix & Architectural Insight (`task-489`):**
+     - Precomputed `est_saving` / `est_cost` independently for both `orig_node` and `other_node` (`est_saving_if_other_s`).
+     - Enforced `len(gated_nodes) == 0` guard on `immediate_gate` and compared `immediate_gate` against **work-conserving `after_pending` (`proposed_tail`)**:
+       - `immediate_gate` still degraded latency (`8.866–11.082 s`) because disabling the slower node hurt throughput on moderate interference (`cpu_medium`) and light shuffle stages.
+       - **`proposed_tail` (work-conserving):** normal `pending` tasks always run first on healthy slots; as soon as `pending` empties, proactive clones launch immediately onto free `other_node` slots (skipping Spark's `75%` + `1.5x` reactive wait) whenever $S(t,n) > \lambda C(t)$.
+
+3. **Success — Replay Validation & Policy Comparisons (`task-489`)**
+   - **Validation against real `spec=default` (`r01_val` under `cpu_contend` on `n2`):**
+     - `wordcount`: real `8.840 s` (`4` clones, `26.199 s` wasted) vs sim `10.025 s` (`4` clones, `33.367 s` wasted).
+     - `sort`: real `9.901 s` (`4` clones, `21.655 s` wasted) vs sim `9.272 s` (`7` clones, `21.453 s` wasted).
+     - `groupby`: real `10.637 s` (`4` clones, `32.812 s` wasted) vs sim `7.803 s` (`6` clones, `26.509 s` wasted).
+   - **Held-out (`11` `val+test` `spec=off` runs) comparison & $\lambda$ sweep:**
+     - `no_spec`: `mean = 8.825 s` (`P95 = 11.955 s`), `wasted = 0.000 s`
+     - Reactive baselines (`spark_default`, `spark_tuned`, `base_paper`, `cbase_reactive`): all `mean = 8.584 s` (`P95 = 10.708 s`), `total_wasted = 41.362 s` / `50.353 s` / `48.846 s` / `49.357 s`
+     - **`proposed_tail` ($\lambda = 2.00$):** **`mean = 8.513 s`** (`P95 = 10.694 s`), **`total_wasted = 40.057 s`** (`0.000 s` on all 6 clean runs) — **strictly beats all 4 reactive baselines on both job time and wasted task-seconds**
+     - **`proposed_tail` ($\lambda = 0.25$):** **`mean = 8.427 s`** (`P95 = 10.553 s`), `total_wasted = 64.073 s` (`9.807 s` mean on interfered runs vs `10.103 s` reactive / `10.635 s` `no_spec`)
+     - **`proposed_tail` ($\lambda = 3.00$):** `mean = 8.766 s`, **`total_wasted = 2.513 s`** (94% waste reduction vs `spark_default` while still faster than `no_spec`)
+
+
 
 
