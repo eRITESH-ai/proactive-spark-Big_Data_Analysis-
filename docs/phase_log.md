@@ -175,9 +175,9 @@ This log tracks every step taken across phases — including failures, root caus
 
 ### Steps Taken, Failures & Fixes
 
-1. **Installed GBDT dependencies (`xgboost 3.2.0`, `lightgbm 4.7.0`, `joblib`) & hit `libgomp.so.1` system-library gap**
-   - **What happened (`task-425`):** `xgboost` imported cleanly, while `lightgbm` raised `OSError: libgomp.so.1: cannot open shared object file` because Ubuntu 26.04 minimal WSL2 lacks `libgomp1`.
-   - **Action & Reasoning:** Kept `scikit-learn`'s `HistGradientBoostingClassifier` + `XGBoost` active and handled `lightgbm` gracefully as an optional model (noting `sudo apt-get install -y libgomp1` enables it without modifying system packages silently).
+1. **Installed GBDT dependencies (`xgboost 3.2.0`, `lightgbm 4.7.0`, `joblib`) & resolved `libgomp.so.1` dependency**
+   - **What happened (`task-425`):** `xgboost` imported cleanly, while `lightgbm` initially raised `OSError: libgomp.so.1: cannot open shared object file` because Ubuntu 26.04 minimal WSL2 lacks `libgomp1`.
+   - **Action & Reasoning (2026-12-06 → 2026-12-07):** Initially kept `HistGradientBoostingClassifier` + `XGBoost` active while making `LightGBM` cleanly loadable once `libgomp1` is installed; on 2026-12-07, after `sudo apt-get update && sudo apt-get install -y libgomp1` was run in WSL2 Ubuntu, upgraded `model/train_predictor.py`, `policy/eval_phase8.py`, and `report/make_figures.py` to tune, save (`data/models/lgbm_predictor.joblib`), and map `lgbm_full` across Phases 5 and 8.
 
 2. **Enforced strict pre-launch feature allow-list (`model/features.py`)**
    - **Design & Reasoning:** Used an explicit allow-list (`36` pre-launch node telemetry metrics + `11` pre-launch scheduler/task numerics + one-hot `workload` and `locality`). Explicitly excluded `node_id` (so the model cannot memorize `n1` vs `n2`), `interference`, `target_node`, `speculation`, `run_id`, and all post-launch outcome columns (`duration_ms`, `killed`, `failed`, `end_reason`, `clean_baseline_ms`).
@@ -190,7 +190,8 @@ This log tracks every step taken across phases — including failures, root caus
      - `logreg_full`: ROC-AUC `0.7067` (`0.6791`), PR-AUC `0.5567` (`0.5567`), F1 `0.5354` (`0.5133`), Brier `0.0765`.
      - `xgb_telemetry_only`: ROC-AUC `0.8483` (`0.7852`), PR-AUC `0.6124` (`0.6105`), F1 `0.6000` (`0.6000`), Brier `0.0724`.
      - `hist_gbdt_full`: ROC-AUC `0.8431` (`0.8404`), PR-AUC `0.6687` (`0.7157`), F1 `0.5379` (`0.5667`), Brier `0.0797`.
-     - `xgb_full` (`max_depth=3`, `min_child_weight=3`, `reg_lambda=1.0`, `best_iteration=63`): **ROC-AUC `0.8445` (`0.8469`), PR-AUC `0.6386` (`0.6942`), F1 `0.6000` (`0.6047` at `0.5`), Brier `0.0719` (`0.0953`)**, batch inference **`21.67 µs/task`**.
+     - `xgb_full` (`max_depth=3`, `min_child_weight=3`, `reg_lambda=1.0`, `best_iteration=63`): **ROC-AUC `0.8445` (`0.8469`), PR-AUC `0.6386` (`0.6942`), F1 `0.6000` (`0.6047` at `0.5`), Brier `0.0719` (`0.0953`)**, batch inference **`13.18 µs/task`** (`5.237 ms` single-task).
+     - `lgbm_full` (`max_depth=4`, `num_leaves=15`, `min_child_samples=15`, `reg_lambda=1.0`, `best_iteration=64`): **`val` ROC-AUC `0.9488`, PR-AUC `0.9084`, F1 `0.8586`** (slightly ahead of `xgb_full` `0.9461` / `0.9056` / `0.8515`); on held-out `test` (`test_spec_off`), **ROC-AUC `0.8247` (`0.8376`), PR-AUC `0.6204` (`0.6657`), Precision `0.7647` (`0.8049`), Recall `0.5270` (`0.4853`), F1 `0.6240` (`0.6055`), Brier `0.0750` (`0.0975`)**, with **~`3.2×–3.6×` faster inference** (**`4.11 µs/task` batch**, **`1.456 ms` single-task**). Saved `data/models/lgbm_predictor.joblib` and added `pred_prob_lgbm` to `data/models/predictions.parquet`.
    - **Top features & error analysis (`task-441`):**
      - Top two features were `w15_non_spark_cpu_proxy` (`0.1544`) and `evlog_active_tasks_node_at_t0` (`0.1285`), directly confirming active-task confound control.
      - On held-out `test` runs, `xgb_full` achieved **`11/11` (`100%`) recall** on degraded `cpu_contend` target-node tasks (`mean_prob = 0.861`, `med_prob = 0.936`), `12/17` on non-target stragglers during interference, and `16/46` on clean-run slow tasks. Saved `data/models/best_predictor.joblib` and `data/models/predictions.parquet`.
@@ -249,20 +250,22 @@ This log tracks every step taken across phases — including failures, root caus
    - **Classifier on 27 unseen runs:**
      - `baseline_cpu_busy_thr`: ROC-AUC `0.6375`, PR-AUC `0.4863`, F1 `0.4541`, Brier `0.2647`.
      - `baseline_non_spark_cpu_thr`: ROC-AUC `0.6349`, PR-AUC `0.4719`, F1 `0.4541`, Brier `0.1024`.
-     - `xgb_full` (frozen): **ROC-AUC `0.9015`**, **PR-AUC `0.7694`**, **F1 `0.6932`**, **Brier `0.0630`** (`Precision = 0.7500`, `Recall = 0.6444`).
+     - `xgb_full` (frozen): **ROC-AUC `0.9015`**, **PR-AUC `0.7694`**, F1 `0.6932`, **Brier `0.0630`** (`Precision = 0.7500`, `Recall = 0.6444`).
+     - `lgbm_full` (frozen): ROC-AUC `0.8810`, PR-AUC `0.7383`, **F1 `0.7025`**, Brier `0.0677` (`Precision = 0.7722`, `Recall = 0.6444`).
    - **Duration estimator on 27 unseen runs:** `ratio_mae = 0.2522`, `duration_mae = 165.8 ms`, **`R² = 0.9536`**.
 
 3. **Multi-repetition replay & paired significance tests (`policy/eval_phase8.py`)**
    - **All `27` runs (`9` clean + `18` interfered):**
      - `no_spec`: `8.646 ± 1.905 s` (`P95 = 11.556 s`), `0.000 s` wasted.
      - Reactive baselines: `spark_default` (`7.911 ± 1.353 s`, `265.340 s` total waste), `spark_tuned` (`7.909 ± 1.337 s`, `264.815 s`), `base_paper` (`7.915 ± 1.350 s`, `260.738 s`), `cbase_reactive` (`7.912 ± 1.353 s`, `261.509 s`).
-     - `proposed_lam_1.50`: **`7.805 ± 1.351 s`** (`7.975 ± 1.144 s` on `18` interfered runs), **`245.029 s` total waste** (`0.000 s` on clean runs). Paired Wilcoxon job-time tests: `p = 0.000438` vs `no_spec`, `0.004853` vs `spark_default` & `cbase_reactive`, `0.004184` vs `base_paper`, `0.011322` vs `spark_tuned` (on interfered runs `p <= 0.0016` vs all 5 baselines).
-     - `proposed_lam_2.00`: `7.849 ± 1.375 s` (`p <= 0.0352` vs all baselines except `spark_tuned` `0.0615`; `p <= 0.0151` on interfered runs vs all 5), **`226.677 s` total waste** (`-14.6%` vs `spark_default`).
-     - `proposed_lam_3.00`: `8.579 ± 1.867 s`, **`33.631 s` total waste** (`-87.3%` vs `spark_default`).
+     - `proposed_lam_1.50` (`xgb`): **`7.805 ± 1.351 s`** (`7.975 ± 1.144 s` on `18` interfered runs), **`245.029 s` total waste** (`0.000 s` on clean runs). Paired Wilcoxon job-time tests: `p = 0.000438` vs `no_spec`, `0.004853` vs `spark_default` & `cbase_reactive`, `0.004184` vs `base_paper`, `0.011322` vs `spark_tuned` (on interfered runs `p <= 0.0016` vs all 5 baselines).
+     - `proposed_lgbm_lam_1.50`: **`7.805 ± 1.351 s`** (`7.975 ± 1.144 s` on `18` interfered runs), `245.478 s` total waste (`0.000 s` on clean runs); identical paired job-time Wilcoxon $p$-values (`0.004853` vs `spark_default`, `0.000935` on interfered runs).
+     - `proposed_lam_2.00` (`xgb` and `lgbm`): `7.849 ± 1.375 s` (`p <= 0.0352` vs all baselines except `spark_tuned` `0.0615`; `p <= 0.0151` on interfered runs vs all 5), **`226.677 s` total waste** (`-14.6%` vs `spark_default`).
+     - `proposed_lam_3.00` (`xgb` / `lgbm`): `8.579 ± 1.867 s` (`33.631 s` total waste, `-87.3%`) / `8.491 ± 1.778 s` (`56.494 s` total waste, `-78.7%`).
 
 4. **Generated figures & final report (`report/make_figures.py`, `report/final_report.md`)**
-   - Installed `matplotlib 3.11.2`, generated 4 charts in `report/figures/` (`pareto_lambda_sweep.png`, `predictor_roc_pr.png`, `workload_breakdown.png`, `replay_validation.png`), visually inspected them, and adjusted Pareto annotation offsets + zero-clamped waste y-axis to eliminate label overlap.
-   - Wrote final technical report in `report/final_report.md`.
+   - Installed `matplotlib 3.11.2`, generated 4 charts in `report/figures/` (`pareto_lambda_sweep.png`, `predictor_roc_pr.png`, `workload_breakdown.png`, `replay_validation.png`), visually inspected them, adjusted Pareto annotation offsets + zero-clamped waste y-axis to eliminate label overlap, and added `LightGBM (Full Pre-Launch)` curves to both `predictor_roc_pr.png` and `pareto_lambda_sweep.png`.
+   - Wrote and updated final technical report in `report/final_report.md`.
 
 
 
