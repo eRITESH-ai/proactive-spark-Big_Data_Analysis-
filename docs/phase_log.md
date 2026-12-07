@@ -336,6 +336,9 @@ This log tracks every step taken across phases — including failures, root caus
    - Installed `fastapi 0.165.2`, `uvicorn 0.55.0`, `streamlit 1.68.0`, and `httpx 0.29.0` into `~/bigdata/venv`; extracted shared `predict_whatif()` helper in `policy/live_controller.py` used by both UIs.
    - Verified `/health`, `/`, `/api/overview`, `/api/live`, `POST /api/predict` (`0.9514` contended → `CLONE`; `0.0452` clean → `NO CLONE`), `/api/figures/*` on FastAPI (`8501`), and `/_stcore/health` + HTML `200 OK` on Streamlit (`8502`). Chrome DevTools remote debugging was not active on host (`DevToolsActivePort` missing), so live visual browser clicking was not performed.
 
+4. **Two-Laptop Migration & Prediction Runbook (`docs/two_node_migration_and_runbook.md`)**
+   - Authored end-to-end requirements and step-by-step migration guide from single-laptop pseudo-nodes (`127.0.0.1` / `127.0.0.2`) to two physical laptops (`cluster.env` IP/replication updates, `chrony` clock sync, passwordless SSH, multi-node HDFS with `dfs.replication=2`, Spark Standalone worker startup, remote collectors/interference via SSH, DataNode-kill fault-tolerance demo, and live/batch prediction + retraining commands for the current XGBoost + LightGBM models).
+
 
 
 
