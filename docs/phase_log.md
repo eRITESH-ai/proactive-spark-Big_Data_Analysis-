@@ -309,6 +309,33 @@ This log tracks every step taken across phases — including failures, root caus
    - **Phase 8 replay & significance:** Both `proposed_lam_1.50`/`2.00` (`xgb`) and `proposed_lgbm_lam_1.50`/`2.00` achieved `7.714 ± 1.341 s` mean job time (`252.589 s` / `249.873 s` total waste, `0.000 s` clean) vs. `spark_default` (`7.815 s` / `262.741 s`), achieving statistically significant reductions in **both** job time (Wilcoxon $p \le 0.0099$ all runs, $p \le 0.0019$ interfered runs across all baselines) and interfered-run wasted compute ($p = 0.003365$ at $\lambda = 1.50$; $p \le 0.0237$ at $\lambda = 2.00$).
    - Regenerated all 4 charts in `report/figures/` (with clean non-overlapping Pareto labels) and updated `report/final_report.md` and `docs/plan.md`.
 
+---
+
+## Deferred Optional Scope Completed — HiBench Suite, Phase 7 Live Controller & Dashboard (2026-12-07)
+
+### Steps Taken, Findings & Results
+
+1. **HiBench-Suite Workloads & Out-of-Domain Evaluation (`experiments/hibench_suite.py`, `experiments/collect_hibench.sh`, `experiments/eval_hibench.py`)**
+   - **Tooling constraint:** Checked upstream `Intel-bigdata/HiBench` (`pom.xml` targets `scala.version 2.11.8` / legacy Spark; `mvn` is not installed). Implemented Spark-3.5.5-native HiBench equivalents (`terasort`, `sql_join`, `ml_kmeans`, `pagerank`) on uniform HDFS Parquet partitions (`data/hibench/`).
+   - **Live execution (`task-868`, `10` runs / `2,031` non-killed tasks / `415` stragglers):**
+     - `lgbm_full` (frozen): **ROC-AUC `0.8999`**, **PR-AUC `0.7351`**, **`F1 = 0.7219`** (`Recall = 0.7880`)
+     - `xgb_full` (frozen): **ROC-AUC `0.8939`**, **PR-AUC `0.6906`**, `F1 = 0.5947` (`Precision = 0.7114`), vs. `baseline_cpu_busy_thr` (`ROC-AUC 0.6162`, `PR-AUC 0.4028`, `F1 0.3016`).
+     - Frozen duration regressor zero-shot `duration_r2 = -0.0965` (`MAE = 248.8 ms`) due to unseen iterative `KMeans`/`PageRank` stage structure.
+     - Replay across `8` `spec=off` runs (`4` clean + `4` `cpu_contend`): Proposed ($\lambda = 1.50\text{–}2.00$) reached **`12.738 s`** mean job time (`150.396 s` waste) vs. `spark_default` (`12.980 s` / `144.647 s`), `base_paper` (`13.691 s`), `cbase_reactive` (`13.780 s`), and `no_spec` (`15.925 s`).
+
+2. **Phase 7 Live Placement & Speculation Controller (`policy/live_controller.py`, `experiments/run_live_demo.sh`)**
+   - **Design & Fix:** Scores live `15 s` trailing JSONL telemetry + Spark Master JSON (`:8080/json/`) via frozen `xgb_full`, `lgbm_full`, and `duration_models.joblib`. Updated `STAGE_PROBE_DEFAULTS` from `stage_idx=4` to `stage_idx=1` after `TestClient` caught a `KeyError` against `clean_baselines.json`, and optimized `load_recent_node_samples()` to scan only the latest 2 JSONL files per node (eliminating a multi-second DrvFs scan timeout on `/api/live`).
+   - **5 Live Spark 3.5.5 Runs (`task-927`, `task-934`, `wordcount small`):**
+     - `live_auto_spec` (`none`): controller chose `no_spec` (`7.800 s` workload, `44.524 s` wall, **`0` clones, `0.000 s` waste**).
+     - `off` (`cpu_contend` on `n2`): `12.483 s` workload, `89.229 s` wall.
+     - `default` (`cpu_contend` on `n2`): `8.283 s` workload, `82.047 s` wall, `4` clones, **`24.461 s` waste**.
+     - `live_auto_spec` (`cpu_contend` on `n2`): controller set `proactive_tuned_speculation` -> `8.696 s` workload, `62.499 s` wall (`-19.5 s` vs. `default`), `3` clones, **`7.362 s` waste (`-69.9%`)**.
+     - `live_placement` (`cpu_contend` on `n2`): controller isolated degraded `n2` -> **`8.244 s` workload, `43.273 s` wall, `0` clones, `0.000 s` waste**.
+
+3. **FastAPI + Streamlit Dashboard (`dashboard/api.py`, `dashboard/streamlit_app.py`, `dashboard/run_dashboards.sh`)**
+   - Installed `fastapi 0.165.2`, `uvicorn 0.55.0`, `streamlit 1.68.0`, and `httpx 0.29.0` into `~/bigdata/venv`; extracted shared `predict_whatif()` helper in `policy/live_controller.py` used by both UIs.
+   - Verified `/health`, `/`, `/api/overview`, `/api/live`, `POST /api/predict` (`0.9514` contended → `CLONE`; `0.0452` clean → `NO CLONE`), `/api/figures/*` on FastAPI (`8501`), and `/_stcore/health` + HTML `200 OK` on Streamlit (`8502`). Chrome DevTools remote debugging was not active on host (`DevToolsActivePort` missing), so live visual browser clicking was not performed.
+
 
 
 
