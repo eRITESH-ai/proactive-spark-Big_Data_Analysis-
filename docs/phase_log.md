@@ -267,6 +267,48 @@ This log tracks every step taken across phases — including failures, root caus
    - Installed `matplotlib 3.11.2`, generated 4 charts in `report/figures/` (`pareto_lambda_sweep.png`, `predictor_roc_pr.png`, `workload_breakdown.png`, `replay_validation.png`), visually inspected them, adjusted Pareto annotation offsets + zero-clamped waste y-axis to eliminate label overlap, and added `LightGBM (Full Pre-Launch)` curves to both `predictor_roc_pr.png` and `pareto_lambda_sweep.png`.
    - Wrote and updated final technical report in `report/final_report.md`.
 
+---
+
+## Dataset Expansion (+100 Dev Runs) & Full Pipeline Retraining (2026-12-07)
+
+### Steps Taken, Checks & Results
+
+1. **Leakage-free Phase 8 isolation & balanced split update (`model/build_dataset.py`, `experiments/collect_expanded_runs.sh`)**
+   - **Design & Reasoning:** To add `+100` fresh `spec=off` runs (`25 -> 125` dev runs) without leaking the untouched `27` Phase 8 runs (`*_p8`) from HDFS into training/validation/test:
+     - Added `--exclude-suffix _p8` (default `"_p8"`) to `model/build_dataset.py`.
+     - Updated `assign_run_splits()` so clean runs beyond 3/workload also follow the `["train", "train", "val", "train", "test"]` (~60/20/20) pattern rather than skipping `test`.
+     - Built resumable `experiments/collect_expanded_runs.sh` with `100` new `spec=off` runs (`21` clean + `79` CPU-interfered across `cpu_light`, `cpu_medium`, `cpu_heavy`, `cpu_contend` targeting both `n1` and `n2` across `wordcount`, `sort`, `groupby`).
+   - **Collection (`task-703`):** All `100/100` new runs finished (`exit_code = 0`), followed by `telemetry/to_parquet.py` writing `24,413` telemetry rows to `hdfs://localhost:9000/telemetry/parquet`.
+   - **System-suspend audit (`sort__small__cpu_contend__n1__spec-off__r03_ds`):** Run #65 had `wall_time_s = 3135.046 s` due to host sleep; verified in rebuilt `tasks_dataset.parquet` that all `97` tasks in run #65 captured the full pre-launch telemetry window (`min w15_sample_count = 15`, `min other_w15_sample_count = 15`, `max dur = 8,088 ms`).
+
+2. **Rebuilt 125-run dataset & verified zero leakage (`task-745`)**
+   - **Dataset (`data/dataset/tasks_dataset.parquet`):** `125` runs, `9,113` tasks × `116` columns (`0` dropped for missing telemetry, `0` `_p8` runs included, `min w15_sample_count = 14`, `max(w15_max_telem_ts_ms - launch_time_ms) = 0 ms`).
+   - **Run-level splits (`0` shared runs):**
+     - `train`: `74` runs, `5,378` tasks, `1,293` stragglers (`24.04%`)
+     - `val`: `24` runs, `1,752` tasks, `452` stragglers (`25.80%`)
+     - `test`: `27` runs, `1,983` total tasks (`1,971` non-killed, `469` stragglers; `1,752` `test_spec_off`)
+
+3. **Retrained Phase 5 predictor & Phase 6 duration/replay (`task-762`)**
+   - **Phase 5 held-out `test` (`1,971` non-killed tasks, vs. previous 25-run dataset):**
+     - `baseline_cpu_busy_thr`: ROC-AUC `0.6507`, PR-AUC `0.5521`, F1 `0.5778`, Brier `0.2764`
+     - `baseline_non_spark_cpu_thr`: ROC-AUC `0.7017`, PR-AUC `0.5808`, F1 `0.5683`, Brier `0.1546`
+     - `logreg_full`: ROC-AUC `0.9258`, PR-AUC `0.8624`, F1 `0.7685`, Brier `0.0787`
+     - `xgb_telemetry_only`: ROC-AUC `0.8939`, PR-AUC `0.8073`, F1 `0.7425`, Brier `0.0898`
+     - `hist_gbdt_full`: ROC-AUC `0.9491`, PR-AUC `0.9037`, F1 `0.8198`, Brier `0.0629`
+     - `xgb_full` (`max_depth=5`, `min_child_weight=5`, `best_iteration=84`): **ROC-AUC `0.9501`** (`+0.1056`), **PR-AUC `0.9025`** (`+0.2639`), **F1 `0.8166` (`0.8193` at `0.5`)**, **Brier `0.0626`**, latency `4.89 µs/task` batch (`7.459 ms` single-task).
+     - `lgbm_full` (`max_depth=3`, `num_leaves=7`, `reg_lambda=3.0`, `best_iteration=145`): **ROC-AUC `0.9436`** (`+0.1189`), **PR-AUC `0.8967`** (`+0.2763`), **F1 at `0.5` = `0.8160`**, **Brier `0.0652`**, **`4.5×` faster single-task inference** (`3.15 µs/task` batch, `1.664 ms` single-task).
+   - **Phase 6 duration estimator & `48`-run `val+test` `spec=off` replay:**
+     - Duration estimator: `val MAE = 162.4 ms` (`R² = 0.9289`), `test MAE = 154.7 ms` (`R² = 0.9296`, improved from `204.1 ms` / `0.8972`).
+     - Replay across `48` held-out runs (`36` interfered + `12` clean): `proposed_tail` at $\lambda=1.50$ (`8.102 s`, `379.638 s` waste, `0.000 s` clean) and $\lambda=2.00$ (`8.231 s`, `311.528 s` waste) strictly beat all reactive baselines (`spark_default`: `8.235 s` / `396.866 s`; `base_paper` & `cbase_reactive`: `8.240 s` / `394.7–397.6 s`) and `no_spec` (`8.797 s`).
+
+4. **Re-evaluated frozen 125-run models on untouched 27 Phase 8 runs & regenerated figures/report (`task-768`, `task-791`)**
+   - **Frozen Phase 8 classifier (`1,971` non-killed tasks, `421` stragglers against clean `train` baselines):**
+     - `lgbm_full`: **ROC-AUC `0.9297`**, **PR-AUC `0.8729`**, F1 `0.7884` (`Precision 0.7680`, `Recall 0.8100`), Brier `0.0640`.
+     - `xgb_full`: ROC-AUC `0.9180`, PR-AUC `0.8703`, **F1 `0.7974`** (`Precision 0.8938`, `Recall 0.7197`), **Brier `0.0631`**.
+     - Frozen duration estimator: `duration_mae = 148.7 ms`, **`R² = 0.9559`**.
+   - **Phase 8 replay & significance:** Both `proposed_lam_1.50`/`2.00` (`xgb`) and `proposed_lgbm_lam_1.50`/`2.00` achieved `7.714 ± 1.341 s` mean job time (`252.589 s` / `249.873 s` total waste, `0.000 s` clean) vs. `spark_default` (`7.815 s` / `262.741 s`), achieving statistically significant reductions in **both** job time (Wilcoxon $p \le 0.0099$ all runs, $p \le 0.0019$ interfered runs across all baselines) and interfered-run wasted compute ($p = 0.003365$ at $\lambda = 1.50$; $p \le 0.0237$ at $\lambda = 2.00$).
+   - Regenerated all 4 charts in `report/figures/` (with clean non-overlapping Pareto labels) and updated `report/final_report.md` and `docs/plan.md`.
+
 
 
 
