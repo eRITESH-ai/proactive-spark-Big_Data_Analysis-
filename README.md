@@ -56,9 +56,8 @@ This project predicts stragglers **before a task is launched** using node-level 
 
 ## Cluster Setup & Tech Stack
 
-### Current Testbed (Phases 1–8)
-- **Two pseudo-nodes on WSL2 Ubuntu:** Two isolated Spark `3.5.5` Standalone workers (`n1` on `127.0.0.1:7078`, CPUs `0–3`; `n2` on `127.0.0.2:7079`, CPUs `4–7`) + Hadoop `3.3.6` HDFS (`replication=1`, `64 MB` blocks) + Master/Driver/collectors pinned to system cores (`8–15`).
-- **Two-laptop migration:** All host/port/core settings live in `cluster/cluster.env`. See `docs/two_node_migration_and_runbook.md` for migrating to two physical laptops (`CLUSTER_MODE="two_node"`, `dfs.replication=2`, `chrony` clock sync, disk/network interference, and the DataNode-kill fault-tolerance demo).
+- **Current Testbed (Phases 1–8):** Two isolated Spark `3.5.5` Standalone workers (`n1` on `127.0.0.1:7078`, CPUs `0–3`; `n2` on `127.0.0.2:7079`, CPUs `4–7`) + Hadoop `3.3.6` HDFS (`replication=1`, `64 MB` blocks) + Master/Driver/collectors pinned to system cores (`8–15`).
+- **Two-laptop migration:** All host/port/core settings live in [`cluster/cluster.env`](cluster/cluster.env). See [`docs/two_node_migration_and_runbook.md`](docs/two_node_migration_and_runbook.md) for migrating to two physical laptops (`CLUSTER_MODE="two_node"`, `dfs.replication=2`, `chrony` clock sync, disk/network interference, and the DataNode-kill fault-tolerance demo).
 
 | Area | Tools & Implementation |
 |---|---|
@@ -74,20 +73,43 @@ This project predicts stragglers **before a task is launched** using node-level 
 
 ## Key Results Summary
 
-Full methodology, significance tests, and figures are in `report/final_report.md`:
+Full methodology, significance tests, and figures are in [`report/final_report.md`](report/final_report.md):
 
 - **Dataset (`125` dev runs + `27` untouched `_p8` held-out runs):** `9,113` dev tasks (`74` train / `24` val / `27` test runs) + `1,971` non-killed Phase 8 evaluation tasks across `none`, `cpu_heavy`, and `cpu_contend`.
-- **Frozen Predictor (27 unseen Phase 8 runs):**
-  - `lgbm_full`: **ROC-AUC `0.9297`**, **PR-AUC `0.8729`**, `F1 = 0.7884` (`3.15 µs/task` batch, `1.664 ms` single-task in Phase 5).
-  - `xgb_full`: **ROC-AUC `0.9180`**, **PR-AUC `0.8703`**, **`F1 = 0.7974`**, `Brier = 0.0631`.
-  - Frozen duration estimator: **`R² = 0.9559`**, `MAE = 148.7 ms`.
-- **Cost-Aware Replay (27 Phase 8 runs, baselines vs. work-conserving `proposed_tail`):**
-  - `no_spec`: `8.548 s` mean job time (`0.000 s` waste).
-  - `spark_default` / `spark_tuned` / `base_paper` (Said 2022) / `cbase_reactive` (Du 2026): `7.812–7.818 s` mean job time, `261.9–264.8 s` total waste (`1.30–1.47 s` false waste on clean runs).
-  - **`proposed_lam_1.50` & `proposed_lam_2.00`:** **`7.714 s`** mean job time (**`0.000 s`** clean waste, `249.9–252.6 s` total waste), statistically significantly outperforming all reactive baselines on both job time (Wilcoxon $p \le 0.0099$) and interfered-run waste ($p \le 0.0237$).
-- **Live Cluster Controller (`Phase 7`) & HiBench (`4` workloads, `10` runs):**
-  - `live_auto_spec` cut live wasted task-seconds by **`69.9%`** vs. `spark_default` (`24.461 s → 7.362 s`), while `live_placement` avoided contended `n2` with `0.000 s` waste.
-  - Zero-shot frozen `lgbm_full` reached **ROC-AUC `0.8999`** / **PR-AUC `0.7351`** on unseen `terasort`, `sql_join`, `ml_kmeans`, and `pagerank` runs.
+
+### Frozen Predictor & Duration Estimator (`27` Unseen Phase 8 Runs)
+
+| Model | ROC-AUC | PR-AUC | Brier | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|---:|---:|
+| `baseline_cpu_busy_thr` | `0.5962` | `0.4783` | `0.2647` | `1.0000` | `0.2043` | `0.3393` |
+| `baseline_non_spark_cpu_thr` | `0.5983` | `0.4618` | `0.1691` | `1.0000` | `0.2043` | `0.3393` |
+| **`xgb_full` (frozen)** | `0.9180` | `0.8703` | **`0.0631`** | **`0.8938`** | `0.7197` | **`0.7974`** |
+| **`lgbm_full` (frozen)** | **`0.9297`** | **`0.8729`** | `0.0640` | `0.7680` | **`0.8100`** | `0.7884` |
+
+- `lgbm_full` runs at `3.15 µs/task` batch (`1.664 ms` single-task in Phase 5, `4.5×` faster than `xgb_full`).
+- Frozen duration estimator: **`R² = 0.9559`**, `MAE = 148.7 ms`.
+
+![ROC and Precision-Recall Curves](report/figures/predictor_roc_pr.png)
+
+### Cost-Aware Replay (`27` Phase 8 Runs: `9` Clean, `18` Interfered)
+
+| Policy | Mean ± Std Job Time | Total Wasted (`9` Clean) | Interfered Mean Job Time |
+|---|---:|---:|---:|
+| `no_spec` | `8.548 ± 1.859 s` | `0.000 s` (`0.000 s`) | `9.112 ± 1.705 s` |
+| `spark_default` | `7.815 ± 1.325 s` | `262.741 s` (`1.297 s`) | `8.025 ± 1.120 s` |
+| `spark_tuned` | `7.812 ± 1.309 s` | `264.815 s` (`1.368 s`) | `8.026 ± 1.101 s` |
+| `base_paper` (Said 2022) | `7.818 ± 1.323 s` | `262.041 s` (`1.397 s`) | `8.030 ± 1.114 s` |
+| `cbase_reactive` (Du 2026) | `7.815 ± 1.325 s` | `261.912 s` (`1.468 s`) | `8.025 ± 1.120 s` |
+| **`proposed_lam_1.50` (`xgb` / `lgbm`)** | **`7.714 ± 1.341 s`** | **`252.589 s` (`0.000 s`)** | **`7.860 ± 1.145 s`** |
+| **`proposed_lam_2.00` (`xgb` / `lgbm`)** | **`7.714 ± 1.341 s`** | **`249.873 s` (`0.000 s`)** | **`7.860 ± 1.145 s`** |
+
+- At $\lambda = 1.50\text{–}2.00$, `proposed_tail` statistically significantly outperforms all reactive baselines on both job time (Wilcoxon $p \le 0.0099$) and interfered-run waste ($p \le 0.0237$), with **`0.000 s`** false waste on clean runs.
+
+![Pareto Lambda Sweep](report/figures/pareto_lambda_sweep.png)
+
+### Live Cluster Controller (`Phase 7`) & HiBench (`4` Workloads, `10` Runs)
+- `live_auto_spec` cut live wasted task-seconds by **`69.9%`** vs. `spark_default` (`24.461 s → 7.362 s`), while `live_placement` avoided contended `n2` with `0.000 s` waste.
+- Zero-shot frozen `lgbm_full` reached **ROC-AUC `0.8999`** / **PR-AUC `0.7351`** on unseen `terasort`, `sql_join`, `ml_kmeans`, and `pagerank` runs.
 
 ---
 
@@ -135,6 +157,15 @@ Full methodology, significance tests, and figures are in `report/final_report.md
    ```bash
    ./dashboard/run_dashboards.sh 8501 8502
    ```
+
+---
+
+## Documentation
+
+- **Full Technical Report:** [`report/final_report.md`](report/final_report.md)
+- **Two-Laptop Migration & Prediction Runbook:** [`docs/two_node_migration_and_runbook.md`](docs/two_node_migration_and_runbook.md)
+- **Project Plan:** [`docs/plan.md`](docs/plan.md)
+- **Milestone & Experiment Log:** [`docs/phase_log.md`](docs/phase_log.md)
 
 ---
 
