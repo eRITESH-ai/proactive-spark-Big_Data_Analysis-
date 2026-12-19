@@ -339,6 +339,31 @@ This log tracks every step taken across phases — including failures, root caus
 4. **Two-Laptop Migration & Prediction Runbook (`docs/two_node_migration_and_runbook.md`)**
    - Authored end-to-end requirements and step-by-step migration guide from single-laptop pseudo-nodes (`127.0.0.1` / `127.0.0.2`) to two physical laptops (`cluster.env` IP/replication updates, `chrony` clock sync, passwordless SSH, multi-node HDFS with `dfs.replication=2`, Spark Standalone worker startup, remote collectors/interference via SSH, DataNode-kill fault-tolerance demo, and live/batch prediction + retraining commands for the current XGBoost + LightGBM models).
 
+---
+
+## Two-Node Cluster Refactoring (Main Laptop + Worker Laptop, 2026-12-18)
+
+### Steps Taken & Reasoning
+
+1. **Switched cluster configuration to `two_node` with this laptop (`VilasithPC`) as Main (`n1`)**
+   - **Files:** `cluster/cluster.env`, `cluster/local.env` (gitignored via `.gitignore`), `cluster/local.env.example`, `cluster/common.sh`, `.gitattributes`, `telemetry/config.py`.
+   - **Reasoning:** Replaced `127.0.0.1` / `127.0.0.2` / `localhost` defaults with `CLUSTER_MODE="two_node"`, `MAIN_HOST="11.12.2.172"` (Main laptop Wi-Fi IP), `HDFS_REPLICATION="2"`, and `NODE2_HOST="WORKER_LAPTOP_IP"` / `NODE2_SSH_USER="WORKER_SSH_USER"` placeholders. Kept `cluster.env` strictly `KEY="VALUE"` so `telemetry/config.py` and `cluster/common.sh` both parse `cluster.env` + `local.env` identically, with `common.sh` resolving `NODE_ROLE` (`main` vs `worker`), `SPARK_LOCAL_IP`, and CPU range clamping per host. Enforced LF line endings for `*.sh`, `*.env`, and `*.conf` in `.gitattributes`.
+
+2. **Made HDFS, Spark, Interference, Experiment, and Dashboard scripts role- and SSH-aware**
+   - **Files:** `cluster/setup_hdfs.sh`, `cluster/hdfs.sh`, `cluster/setup_spark.sh`, `cluster/spark.sh`, `cluster/spark-defaults.conf`, `experiments/interference.sh`, `experiments/run_experiment.sh`, `experiments/run_hibench.sh`, `experiments/run_live_demo.sh`, `dashboard/run_dashboards.sh`.
+   - **Reasoning:**
+     - `setup_hdfs.sh` / `hdfs.sh`: bind NameNode and DataNode RPC/HTTP on `0.0.0.0`, disable reverse-DNS IP-hostname check, skip NameNode formatting on `worker`, and support `start-all` / `stop-all` via SSH.
+     - `setup_spark.sh` / `spark.sh`: set `SPARK_LOCAL_IP` and `SPARK_PUBLIC_DNS` per role, set `spark.driver.host` + `spark.driver.bindAddress=0.0.0.0` so remote Worker `n2` can reach Driver on Main, fix `< 1` local worker count check in `two_node` mode, and support `start-all` / `stop-all`.
+     - `interference.sh`, `run_experiment.sh`, `run_hibench.sh`, `run_live_demo.sh`: dispatch `n2` `stress-ng` interference (including `disk_contend`), remote `telemetry/collector.py`, live telemetry sync, and `live_placement` Worker stop/start over `ssh_node2`, and removed hardcoded `/mnt/c/Capstone-Project/...` path in `run_live_demo.sh`.
+     - `docs/two_node_migration_and_runbook.md`: updated manual setup instructions to match the new role-aware scripts and local environment (`11.12.2.172`, mirrored WSL2, Cloudflare WARP / AP isolation notes).
+
+3. **Live Two-Laptop Bring-Up & Bug Fixes (`172.16.71.18` Main + `172.16.71.100` Worker, 2026-12-19)**
+   - **Network & Firewall:** Switched from campus Wi-Fi (`11.12.0.0/19`, which had AP client isolation) to a shared hotspot (`172.16.71.18` Main / `172.16.71.100` Worker `e_ritesh`), paused Cloudflare WARP (`172.16.0.2`), added inbound Windows Firewall rules, and enabled passwordless SSH from `vilasith` to `e_ritesh`.
+   - **Reverse-DNS Stall Fix (`/etc/hosts`):** Without `/etc/hosts` entries, Hadoop NameNode RPCs stalled `20–40 s` per lookup (`150 s` safe mode exit). Added `172.16.71.18 VilasithPC` and `172.16.71.100 Ritesh` to `/etc/hosts` on both machines.
+   - **Multi-User `PYSPARK_PYTHON` Fix (`cluster/setup_spark.sh`):** Hardcoding `PYSPARK_PYTHON="${VENV_DIR}/bin/python"` caused Worker `n2` (`e_ritesh`) to fail with `No such file or directory` for `/home/vilasith/bigdata/venv/bin/python`. Updated `setup_spark.sh` to prepend `${VENV_DIR}/bin` to `PATH` and set `PYSPARK_PYTHON="python3.11"` so each laptop resolves its own `~/bigdata/venv/bin/python3.11`.
+   - **Verified Checkpoint:** `hdfs.sh status` showed `Live datanodes (2)`, `spark.sh status` showed `aliveworkers: 2` (`8` cores, `6144` MB), and `spark-submit cluster/smoke_test.py` completed `16/16` tasks across both `172.16.71.18` (`12` tasks) and `172.16.71.100` (`4` tasks).
+
+
 
 
 

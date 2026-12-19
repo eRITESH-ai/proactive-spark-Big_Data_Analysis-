@@ -6,27 +6,19 @@ import math
 import os
 import re
 import subprocess
+import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from telemetry.config import load_cluster_config  # noqa: E402
+
 
 def load_node_webui_map(cluster_env_path: Path) -> dict[str, str]:
-    env_vals: dict[str, str] = {}
-    if cluster_env_path.exists():
-        for line in cluster_env_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            env_vals[k.strip()] = v.strip().strip('"').strip("'")
-    mapping: dict[str, str] = {}
-    for idx in ("1", "2"):
-        nid = env_vals.get(f"NODE{idx}_ID")
-        host = env_vals.get(f"NODE{idx}_HOST")
-        port = env_vals.get(f"NODE{idx}_WORKER_WEBUI_PORT")
-        if nid and host and port:
-            mapping[f"{host}:{port}"] = nid
-    return mapping
+    if not cluster_env_path.exists():
+        return {}
+    cfg = load_cluster_config(cluster_env_path)
+    return {f"{n.host}:{n.worker_webui_port}": nid for nid, n in cfg.nodes.items()}
 
 
 def resolve_node_id(exec_info: dict, webui_map: dict[str, str]) -> str:

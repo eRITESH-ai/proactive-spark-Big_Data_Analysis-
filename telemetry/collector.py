@@ -274,7 +274,8 @@ def read_proc_stat_totals() -> tuple[int, int]:
 def upload_to_hdfs(local_path: Path, hdfs_dest: str) -> None:
     parent = hdfs_dest.rsplit("/", 1)[0]
     subprocess.run(["hdfs", "dfs", "-mkdir", "-p", parent], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["hdfs", "dfs", "-put", "-f", str(local_path), hdfs_dest], check=True)
+    # Run from local_path.parent with basename so HDFS FsShell never trips on spaces in parent dirs
+    subprocess.run(["hdfs", "dfs", "-put", "-f", local_path.name, hdfs_dest], cwd=str(local_path.parent), check=True)
 
 
 def run_collector(

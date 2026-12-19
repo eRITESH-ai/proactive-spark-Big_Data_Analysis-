@@ -26,6 +26,9 @@ class ClusterConfig:
     telemetry_parquet_dir: str
     telemetry_interval_s: float
     nodes: dict[str, NodeConfig]
+    local_role: str = "main"
+    node2_ssh_user: str = ""
+    node2_repo_dir: str = ""
 
 
 def _parse_cpu_list(spec: str) -> list[int]:
@@ -57,12 +60,7 @@ def _expand_vars(val: str, env: dict[str, str]) -> str:
     return out
 
 
-def load_cluster_config(cluster_env_path: str | Path | None = None) -> ClusterConfig:
-    if cluster_env_path is None:
-        cluster_env_path = Path(__file__).resolve().parent.parent / "cluster" / "cluster.env"
-    path = Path(cluster_env_path)
-
-    raw: dict[str, str] = {"HOME": os.environ.get("HOME", "")}
+def _parse_env_file(path: Path, raw: dict[str, str]) -> None:
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -70,6 +68,18 @@ def load_cluster_config(cluster_env_path: str | Path | None = None) -> ClusterCo
         k, v = line.split("=", 1)
         v = v.strip().strip('"').strip("'")
         raw[k.strip()] = _expand_vars(v, raw)
+
+
+def load_cluster_config(cluster_env_path: str | Path | None = None) -> ClusterConfig:
+    if cluster_env_path is None:
+        cluster_env_path = Path(__file__).resolve().parent.parent / "cluster" / "cluster.env"
+    path = Path(cluster_env_path)
+
+    raw: dict[str, str] = {"HOME": os.environ.get("HOME", "")}
+    _parse_env_file(path, raw)
+    local_env = path.parent / "local.env"
+    if local_env.exists():
+        _parse_env_file(local_env, raw)
 
     nodes: dict[str, NodeConfig] = {}
     for idx in ("1", "2"):
@@ -95,4 +105,7 @@ def load_cluster_config(cluster_env_path: str | Path | None = None) -> ClusterCo
         telemetry_parquet_dir=raw.get("TELEMETRY_HDFS_PARQUET_DIR", "/telemetry/parquet"),
         telemetry_interval_s=float(raw.get("TELEMETRY_INTERVAL_S", "1.0")),
         nodes=nodes,
+        local_role=raw.get("NODE_ROLE", "main"),
+        node2_ssh_user=raw.get("NODE2_SSH_USER", ""),
+        node2_repo_dir=raw.get("NODE2_REPO_DIR", ""),
     )

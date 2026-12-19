@@ -31,6 +31,7 @@ from model.build_dataset import (  # noqa: E402
 from model.features import build_feature_matrix  # noqa: E402
 from policy.duration_model import compute_norm_factors, make_other_node_df  # noqa: E402
 from policy.replay_sim import simulate_run  # noqa: E402
+from policy.risk_budget import WasteBudgetController  # noqa: E402
 from telemetry.config import load_cluster_config  # noqa: E402
 
 
@@ -60,20 +61,74 @@ def label_with_frozen_baselines(df: pd.DataFrame, baselines_path: Path, alpha: f
     return out
 
 
-def paired_tests(a: np.ndarray, b: np.ndarray) -> dict[str, Any]:
+def holm_bonferroni(pvals: list[float]) -> list[float]:
+    """Adjust p-values using Holm-Bonferroni step-down procedure."""
+    m = len(pvals)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(pvals), key=lambda x: x[1])
+    adj = [0.0] * m
+    running_max = 0.0
+    for rank, (orig_idx, p) in enumerate(indexed):
+        val = min(1.0, (m - rank) * float(p))
+        running_max = max(running_max, val)
+        adj[orig_idx] = round(running_max, 6)
+    return adj
+
+
+def paired_tests(a: np.ndarray, b: np.ndarray, n_boot: int = 2000, seed: int = 42) -> dict[str, Any]:
     diff = a - b
     mean_diff = float(np.mean(diff))
+    mean_b = float(np.mean(b))
+    pct_diff = (mean_diff / mean_b * 100.0) if abs(mean_b) > 1e-9 else 0.0
     std_diff = float(np.std(diff, ddof=1)) if len(diff) > 1 else 0.0
+
+    # Paired bootstrap 95% CI on mean(a - b)
+    rng = np.random.default_rng(seed)
+    n = len(diff)
+    if n > 1 and not np.allclose(diff, 0):
+        idx = rng.integers(0, n, size=(n_boot, n))
+        boot_means = diff[idx].mean(axis=1)
+        ci_low, ci_high = np.percentile(boot_means, [2.5, 97.5])
+    else:
+        ci_low, ci_high = mean_diff, mean_diff
+
     if np.allclose(diff, 0):
-        return {"mean_diff": 0.0, "std_diff": 0.0, "ttest_p": 1.0, "wilcoxon_p": 1.0}
+        return {
+            "mean_diff": 0.0,
+            "pct_diff": 0.0,
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+            "std_diff": 0.0,
+            "rank_biserial_r": 0.0,
+            "ttest_p": 1.0,
+            "wilcoxon_p": 1.0,
+        }
     _, t_p = ttest_rel(a, b)
     try:
         _, w_p = wilcoxon(a, b, zero_method="wilcox")
     except ValueError:
         w_p = 1.0
+
+    # Matched-pairs rank-biserial correlation r = (W+ - W-) / (W+ + W-)
+    nz = diff[np.abs(diff) > 1e-12]
+    if len(nz) > 0:
+        from scipy.stats import rankdata
+
+        ranks = rankdata(np.abs(nz))
+        w_pos = float(ranks[nz > 0].sum())
+        w_neg = float(ranks[nz < 0].sum())
+        rank_biserial = (w_pos - w_neg) / max(w_pos + w_neg, 1e-9)
+    else:
+        rank_biserial = 0.0
+
     return {
         "mean_diff": round(mean_diff, 4),
+        "pct_diff": round(pct_diff, 2),
+        "ci95_low": round(float(ci_low), 4),
+        "ci95_high": round(float(ci_high), 4),
         "std_diff": round(std_diff, 4),
+        "rank_biserial_r": round(float(rank_biserial), 4),
         "ttest_p": round(float(t_p), 6),
         "wilcoxon_p": round(float(w_p), 6),
     }
@@ -84,48 +139,53 @@ def main() -> None:
     parser.add_argument("--repo-dir", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--run-suffix", default="_p8")
     parser.add_argument("--telemetry-source", default="hdfs", choices=["hdfs", "local"])
+    parser.add_argument("--from-parquet", action="store_true", help="Re-evaluate cached data/phase8/phase8_tasks.parquet without HDFS.")
     args = parser.parse_args()
 
     repo_dir = Path(args.repo_dir).resolve()
-    cluster_env = repo_dir / "cluster" / "cluster.env"
-    cfg = load_cluster_config(cluster_env)
-    webui_map = _load_webui_map(cluster_env)
-    host_map = {n.host: nid for nid, n in cfg.nodes.items()}
-
-    # Ensure zero overlap with Phase 4 train/val runs
-    train_ds = pd.read_parquet(repo_dir / "data" / "dataset" / "tasks_dataset.parquet")
-    used_train_val_runs = set(train_ds.loc[train_ds["split"].isin(["train", "val"]), "run_tag"].unique())
-
-    telem_df = load_telemetry_df(args.telemetry_source, repo_dir, cluster_env)
-    avail_telem = set(telem_df["run_tag"].astype(str).unique())
-
-    run_files = sorted((repo_dir / "data" / "runs").glob(f"*{args.run_suffix}.json"))
-    all_tasks: list[dict[str, Any]] = []
-    run_tags: list[str] = []
-    for rf in run_files:
-        meta = json.loads(rf.read_text(encoding="utf-8"))
-        if int(meta.get("exit_code", 1)) != 0:
-            continue
-        rt = meta["run_tag"]
-        assert rt not in used_train_val_runs, f"Run {rt} overlaps train/val!"
-        if rt not in avail_telem:
-            raise RuntimeError(f"Missing telemetry for {rt}")
-        all_tasks.extend(parse_event_log(meta, webui_map, host_map))
-        run_tags.append(rt)
-
-    tasks_df = pd.DataFrame(all_tasks)
-    joined_df = join_prelaunch_telemetry(
-        tasks_df,
-        telem_df,
-        window_s=15,
-        short_window_s=5,
-        node_ids=tuple(cfg.nodes.keys())[:2],  # type: ignore[arg-type]
-    )
-    assert int((joined_df["w15_sample_count"] == 0).sum()) == 0, "Missing pre-launch telemetry in Phase 8 runs!"
-    assert int((joined_df["w15_max_telem_ts_ms"] - joined_df["launch_time_ms"]).max()) <= 0, "Telemetry leakage!"
-
     baselines_path = repo_dir / "data" / "dataset" / "clean_baselines.json"
-    df = label_with_frozen_baselines(joined_df, baselines_path, alpha=1.5)
+    if args.from_parquet:
+        df = pd.read_parquet(repo_dir / "data" / "phase8" / "phase8_tasks.parquet")
+        run_tags = sorted(df["run_tag"].astype(str).unique().tolist())
+    else:
+        cluster_env = repo_dir / "cluster" / "cluster.env"
+        cfg = load_cluster_config(cluster_env)
+        webui_map = _load_webui_map(cluster_env)
+        host_map = {n.host: nid for nid, n in cfg.nodes.items()}
+
+        # Ensure zero overlap with Phase 4 train/val runs
+        train_ds = pd.read_parquet(repo_dir / "data" / "dataset" / "tasks_dataset.parquet")
+        used_train_val_runs = set(train_ds.loc[train_ds["split"].isin(["train", "val"]), "run_tag"].unique())
+
+        telem_df = load_telemetry_df(args.telemetry_source, repo_dir, cluster_env)
+        avail_telem = set(telem_df["run_tag"].astype(str).unique())
+
+        run_files = sorted((repo_dir / "data" / "runs").glob(f"*{args.run_suffix}.json"))
+        all_tasks: list[dict[str, Any]] = []
+        run_tags = []
+        for rf in run_files:
+            meta = json.loads(rf.read_text(encoding="utf-8"))
+            if int(meta.get("exit_code", 1)) != 0:
+                continue
+            rt = meta["run_tag"]
+            assert rt not in used_train_val_runs, f"Run {rt} overlaps train/val!"
+            if rt not in avail_telem:
+                raise RuntimeError(f"Missing telemetry for {rt}")
+            all_tasks.extend(parse_event_log(meta, webui_map, host_map))
+            run_tags.append(rt)
+
+        tasks_df = pd.DataFrame(all_tasks)
+        joined_df = join_prelaunch_telemetry(
+            tasks_df,
+            telem_df,
+            window_s=15,
+            short_window_s=5,
+            node_ids=tuple(cfg.nodes.keys())[:2],  # type: ignore[arg-type]
+        )
+        assert int((joined_df["w15_sample_count"] == 0).sum()) == 0, "Missing pre-launch telemetry in Phase 8 runs!"
+        assert int((joined_df["w15_max_telem_ts_ms"] - joined_df["launch_time_ms"]).max()) <= 0, "Telemetry leakage!"
+
+        df = label_with_frozen_baselines(joined_df, baselines_path, alpha=1.5)
 
     # Load FROZEN Phase 5 classifier and Phase 6 duration models
     pred_art = joblib.load(repo_dir / "data" / "models" / "best_predictor.joblib")
@@ -181,6 +241,22 @@ def main() -> None:
         df["lgbm_est_saving_s"] = np.round(df["pred_prob_lgbm"].to_numpy() * np.maximum(0.0, d_strag_self_s - d_other_s), 4)
         df["lgbm_est_saving_if_other_s"] = np.round(df["pred_prob_lgbm_other"].to_numpy() * np.maximum(0.0, d_strag_other_s - d_self_s), 4)
 
+    conformal_cal = dur_art.get("conformal_calibrator")
+    if conformal_cal is not None:
+        conf_self = conformal_cal.score_batch(df["pred_prob_straggler"].to_numpy(), d_other_s, d_strag_self_s, base_all / 1000.0)
+        conf_other = conformal_cal.score_batch(df["pred_prob_other"].to_numpy(), d_self_s, d_strag_other_s, base_all / 1000.0)
+        df["conformal_gate"] = conf_self["conformal_gate"]
+        df["conformal_saving_s"] = np.round(conf_self["conformal_saving_s"], 4)
+        df["conformal_cost_s"] = np.round(conf_self["conformal_cost_s"], 4)
+        df["conformal_gate_other"] = conf_other["conformal_gate"]
+        df["conformal_saving_if_other_s"] = np.round(conf_other["conformal_saving_s"], 4)
+        df["conformal_cost_if_other_s"] = np.round(conf_other["conformal_cost_s"], 4)
+        if lgbm_art is not None:
+            conf_lgb_self = conformal_cal.score_batch(df["pred_prob_lgbm"].to_numpy(), d_other_s, d_strag_self_s, base_all / 1000.0)
+            conf_lgb_other = conformal_cal.score_batch(df["pred_prob_lgbm_other"].to_numpy(), d_self_s, d_strag_other_s, base_all / 1000.0)
+            df["lgbm_conformal_saving_s"] = np.round(conf_lgb_self["conformal_saving_s"], 4)
+            df["lgbm_conformal_saving_if_other_s"] = np.round(conf_lgb_other["conformal_saving_s"], 4)
+
     out_dir = repo_dir / "data" / "phase8"
     out_dir.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out_dir / "phase8_tasks.parquet", index=False)
@@ -211,13 +287,25 @@ def main() -> None:
         ("spark_tuned", 0.0, "after_pending"),
         ("base_paper", 0.0, "after_pending"),
         ("cbase_reactive", 0.2, "after_pending"),
+        ("late", 0.0, "after_pending"),
+        ("dolly", 0.0, "after_pending"),
+        ("wrangler", 0.0, "after_pending"),
+        ("placement_avoidance", 0.0, "after_pending"),
+        ("oracle", 1.50, "after_pending"),
     ]
     for lam in (0.10, 0.25, 0.50, 0.80, 1.00, 1.50, 2.00, 2.50, 3.00):
         policies.append(("proposed_proactive", lam, "after_pending"))
+    for lam in (0.80, 1.50, 2.00):
+        policies.append(("proposed_conformal", lam, "after_pending"))
 
     per_run_rows = []
     for pol, lam, mode in policies:
-        label = pol if pol != "proposed_proactive" else f"proposed_lam_{lam:.2f}"
+        if pol == "proposed_proactive":
+            label = f"proposed_lam_{lam:.2f}"
+        elif pol == "proposed_conformal":
+            label = f"proposed_conformal_lam_{lam:.2f}"
+        else:
+            label = pol
         for rt, run_df in df.groupby("run_tag"):
             res = simulate_run(run_df, policy=pol, lam=lam, proactive_priority=mode)
             meta = run_df.iloc[0]
@@ -225,6 +313,25 @@ def main() -> None:
                 "policy": label,
                 "base_policy": pol,
                 "lambda": lam,
+                "run_tag": rt,
+                "run_id": meta["run_id"],
+                "workload": meta["workload"],
+                "interference": meta["interference"],
+                "target_node": meta["target_node"],
+                **res,
+            })
+
+    # Online adaptive waste-budget controller across stream of runs
+    for budget_pct in (5, 10, 15):
+        ctrl = WasteBudgetController(budget_ratio=budget_pct / 100.0, lam_init=1.50)
+        label = f"proposed_budget_{budget_pct}pct"
+        for rt, run_df in df.groupby("run_tag"):
+            res = simulate_run(run_df, policy="proposed_budget", lam=ctrl.lam, proactive_priority="after_pending", budget_ctrl=ctrl)
+            meta = run_df.iloc[0]
+            per_run_rows.append({
+                "policy": label,
+                "base_policy": "proposed_budget",
+                "lambda": round(ctrl.lam, 3),
                 "run_tag": rt,
                 "run_id": meta["run_id"],
                 "workload": meta["workload"],
@@ -296,13 +403,19 @@ def main() -> None:
     piv_waste = per_run_df.pivot(index="run_tag", columns="policy", values="sim_wasted_task_s")
     interf_tags = sorted(per_run_df[per_run_df["interference"] != "none"]["run_tag"].unique())
 
-    sig_targets = ["proposed_lam_0.80", "proposed_lam_1.50", "proposed_lam_2.00"]
+    sig_targets = [
+        "proposed_lam_1.50",
+        "proposed_lam_2.00",
+        "proposed_conformal_lam_1.50",
+        "proposed_budget_10pct",
+    ]
     if lgbm_art is not None:
         sig_targets.extend(["proposed_lgbm_lam_1.50", "proposed_lgbm_lam_2.00"])
+    base_list = ("no_spec", "spark_default", "spark_tuned", "base_paper", "cbase_reactive", "late", "dolly", "wrangler")
     sig_tests: dict[str, Any] = {}
     for prop in sig_targets:
         sig_tests[prop] = {}
-        for base in ("no_spec", "spark_default", "spark_tuned", "base_paper", "cbase_reactive"):
+        for base in base_list:
             sig_tests[prop][f"vs_{base}"] = {
                 "all_runs_job_time": paired_tests(piv_time[prop].to_numpy(), piv_time[base].to_numpy()),
                 "interfered_runs_job_time": paired_tests(
@@ -315,6 +428,12 @@ def main() -> None:
                     piv_waste.loc[interf_tags, base].to_numpy(),
                 ),
             }
+        # Holm-Bonferroni correction across all 8 baseline comparisons for this target
+        for metric_key in ("all_runs_job_time", "interfered_runs_job_time", "all_runs_wasted_s", "interfered_runs_wasted_s"):
+            raw_ps = [sig_tests[prop][f"vs_{b}"][metric_key]["wilcoxon_p"] for b in base_list]
+            holm_ps = holm_bonferroni(raw_ps)
+            for b, hp in zip(base_list, holm_ps):
+                sig_tests[prop][f"vs_{b}"][metric_key]["wilcoxon_holm_p"] = hp
 
     pred_eval = {
         "baseline_cpu_busy_thr": clf_metrics("baseline_prob_cpu_busy", 0.79),

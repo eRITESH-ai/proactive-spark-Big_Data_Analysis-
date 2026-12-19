@@ -1,6 +1,27 @@
+# Large datasets, logs, models, and run metadata
 data/
+*.log
+*.pid
+*.tmp
+
+# Per-machine config & secrets (never commit keys, tokens, or local overrides)
+cluster/local.env
+*.local.env
+.env
+.env.*
+*.pem
+*.key
+*.pub
+id_rsa*
+id_ed25519*
+password*
+*credentials*
+*secret*
+
+# Python & OS artifacts
 *.pyc
 __pycache__/
 .venv/
 .pytest_cache/
-*.log
+.DS_Store
+Thumbs.db

@@ -11,14 +11,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-source "$REPO_DIR/cluster/cluster.env"
+source "$REPO_DIR/cluster/common.sh"
+require_two_node_configured
 
 export JAVA_HOME HADOOP_HOME HADOOP_CONF_DIR SPARK_HOME
 export PATH="$BIGDATA_ROOT/venv/bin:$JAVA_HOME/bin:$HADOOP_HOME/bin:$SPARK_HOME/bin:$SPARK_HOME/sbin:$PATH"
 
-"$REPO_DIR/cluster/hdfs.sh" start >/dev/null
+"$REPO_DIR/cluster/hdfs.sh" start-all >/dev/null
 hdfs dfsadmin -safemode wait >/dev/null
-"$REPO_DIR/cluster/spark.sh" start >/dev/null
+"$REPO_DIR/cluster/spark.sh" start-all >/dev/null
 
 OUT_DIR="$REPO_DIR/data/phase7"
 LOG_DIR="$OUT_DIR/logs"
@@ -43,33 +44,83 @@ run_one_live() {
   fi
 
   local telem_pids=()
-  cleanup_live() {
+  local remote_telem=0
+  stop_live_collectors() {
     for pid in "${telem_pids[@]:-}"; do
       if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
         kill -TERM "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
       fi
     done
+    telem_pids=()
+    if [ "$remote_telem" -eq 1 ]; then
+      ssh_node2 "if [ -f '/tmp/telem_${tag}_${NODE2_ID}.pid' ]; then \
+        rpid=\$(cat '/tmp/telem_${tag}_${NODE2_ID}.pid'); \
+        kill -TERM \"\$rpid\" 2>/dev/null || true; \
+        while kill -0 \"\$rpid\" 2>/dev/null; do sleep 0.5; done; \
+        rm -f '/tmp/telem_${tag}_${NODE2_ID}.pid'; \
+      fi" || true
+      remote_telem=0
+    fi
+  }
+
+  cleanup_live() {
+    stop_live_collectors
     "$REPO_DIR/experiments/interference.sh" stop "$tgt" >/dev/null 2>&1 || true
-    # Ensure both workers are running cleanly after placement tests
-    if ! jps | grep -q "Worker"; then
+    if [ "${CLUSTER_MODE:-pseudo}" = "two_node" ]; then
+      ssh_node2 "cd '${NODE2_REPO_DIR}' && ./cluster/spark.sh start >/dev/null" || true
+    elif ! jps | grep -q "Worker"; then
       "$REPO_DIR/cluster/spark.sh" start >/dev/null
     fi
   }
   trap cleanup_live RETURN
 
   "$REPO_DIR/experiments/interference.sh" start "$tgt" "$inf"
-  for nid in "$NODE1_ID" "$NODE2_ID"; do
+  if [ "${CLUSTER_MODE:-pseudo}" = "two_node" ]; then
     taskset -c "$SYSTEM_CPUS" "$BIGDATA_ROOT/venv/bin/python" \
       "$REPO_DIR/telemetry/collector.py" \
-      --node-id "$nid" \
+      --node-id "$NODE1_ID" \
       --run-tag "$tag" \
       --interval "$TELEMETRY_INTERVAL_S" \
       --output-dir "$TELEM_DIR" \
-      --cluster-env "$REPO_DIR/cluster/cluster.env" > "$LOG_DIR/${tag}__telem_${nid}.log" 2>&1 &
+      --cluster-env "$REPO_DIR/cluster/cluster.env" > "$LOG_DIR/${tag}__telem_${NODE1_ID}.log" 2>&1 &
     telem_pids+=("$!")
-  done
+
+    ssh_node2 "cd '${NODE2_REPO_DIR}' && source cluster/common.sh && \
+      export JAVA_HOME HADOOP_HOME HADOOP_CONF_DIR && \
+      export PATH=\"\$BIGDATA_ROOT/venv/bin:\$JAVA_HOME/bin:\$HADOOP_HOME/bin:\$PATH\" && \
+      mkdir -p data/phase7/logs data/telemetry/raw; \
+      setsid taskset -c \"\$SYSTEM_CPUS\" \"\$BIGDATA_ROOT/venv/bin/python\" telemetry/collector.py \
+        --node-id '${NODE2_ID}' \
+        --run-tag '${tag}' \
+        --interval '${TELEMETRY_INTERVAL_S}' \
+        --output-dir data/telemetry/raw \
+        --cluster-env cluster/cluster.env > 'data/phase7/logs/${tag}__telem_${NODE2_ID}.log' 2>&1 < /dev/null & \
+      echo \$! > '/tmp/telem_${tag}_${NODE2_ID}.pid'"
+    remote_telem=1
+  else
+    for nid in "$NODE1_ID" "$NODE2_ID"; do
+      taskset -c "$SYSTEM_CPUS" "$BIGDATA_ROOT/venv/bin/python" \
+        "$REPO_DIR/telemetry/collector.py" \
+        --node-id "$nid" \
+        --run-tag "$tag" \
+        --interval "$TELEMETRY_INTERVAL_S" \
+        --output-dir "$TELEM_DIR" \
+        --cluster-env "$REPO_DIR/cluster/cluster.env" > "$LOG_DIR/${tag}__telem_${nid}.log" 2>&1 &
+      telem_pids+=("$!")
+    done
+  fi
   sleep 16
+
+  # In two_node mode, pull n2's trailing JSONL file locally so live_controller sees both nodes
+  if [ "${CLUSTER_MODE:-pseudo}" = "two_node" ]; then
+    local remote_rel
+    remote_rel="$(ssh_node2 "cd '${NODE2_REPO_DIR}' && find data/telemetry/raw -name '*${tag}*.jsonl' -type f | head -n 1")"
+    if [ -n "$remote_rel" ]; then
+      mkdir -p "$(dirname "$REPO_DIR/$remote_rel")"
+      ssh_node2 "cat '${NODE2_REPO_DIR}/${remote_rel}'" > "$REPO_DIR/$remote_rel"
+    fi
+  fi
 
   # Consult live Phase 7 pre-launch controller
   local decision_json="$OUT_DIR/${tag}__decision.json"
@@ -91,7 +142,11 @@ run_one_live() {
     action="live_placement_${LIVE_ACTION}"
     if [ "$LIVE_FLAGGED_WORKER" = "n2" ]; then
       echo "Phase 7 controller flagged degraded worker n2; placing execution strictly on healthy n1..."
-      SPARK_WORKER_OPTS="" "$SPARK_HOME/sbin/spark-daemon.sh" stop org.apache.spark.deploy.worker.Worker "$NODE2_WORKER_INSTANCE" >/dev/null || true
+      if [ "${CLUSTER_MODE:-pseudo}" = "two_node" ]; then
+        ssh_node2 "cd '${NODE2_REPO_DIR}' && ./cluster/spark.sh stop >/dev/null" || true
+      else
+        SPARK_WORKER_OPTS="" "$SPARK_HOME/sbin/spark-daemon.sh" stop org.apache.spark.deploy.worker.Worker "$NODE2_WORKER_INSTANCE" >/dev/null || true
+      fi
       spec_args=(--conf spark.speculation=false --conf spark.cores.max=4 --conf spark.scheduler.minRegisteredResourcesRatio=1.0)
     else
       read -r -a spec_args <<< "$LIVE_SPARK_CONFS"
@@ -115,18 +170,16 @@ run_one_live() {
 
   # Restore Worker 2 if temporarily paused for live placement test
   if [ "$mode" = "live_placement" ] && [ "${LIVE_FLAGGED_WORKER:-}" = "n2" ]; then
-    taskset -c "$NODE2_CPUS" "$SPARK_HOME/sbin/spark-daemon.sh" start org.apache.spark.deploy.worker.Worker "$NODE2_WORKER_INSTANCE" \
-      --host "$NODE2_HOST" --webui-port "$NODE2_WORKER_WEBUI_PORT" --port "$NODE2_WORKER_PORT" \
-      -c "$NODE2_CORES" -m "$NODE2_WORKER_MEMORY" "$SPARK_MASTER_URL" >/dev/null || true
+    if [ "${CLUSTER_MODE:-pseudo}" = "two_node" ]; then
+      ssh_node2 "cd '${NODE2_REPO_DIR}' && ./cluster/spark.sh start >/dev/null" || true
+    else
+      taskset -c "$NODE2_CPUS" "$SPARK_HOME/sbin/spark-daemon.sh" start org.apache.spark.deploy.worker.Worker "$NODE2_WORKER_INSTANCE" \
+        --host "$NODE2_HOST" --webui-port "$NODE2_WORKER_WEBUI_PORT" --port "$NODE2_WORKER_PORT" \
+        -c "$NODE2_CORES" -m "$NODE2_WORKER_MEMORY" "$SPARK_MASTER_URL" >/dev/null || true
+    fi
   fi
 
-  for pid in "${telem_pids[@]:-}"; do
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      kill -TERM "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
-  telem_pids=()
+  stop_live_collectors
   "$REPO_DIR/experiments/interference.sh" stop "$tgt" >/dev/null 2>&1 || true
 
   app_id="$(grep -oE 'app-[0-9]{14}-[0-9]{4}' "$log" | head -n 1 || true)"
@@ -161,15 +214,17 @@ run_one_live "live_auto_spec" "cpu_contend" "r01_p7"
 run_one_live "live_placement" "cpu_contend" "r01_p7"
 
 echo "Analyzing Phase 7 live event logs..."
-"$BIGDATA_ROOT/venv/bin/python" - <<'PY'
+REPO_DIR="$REPO_DIR" "$BIGDATA_ROOT/venv/bin/python" - <<'PY'
 import json
+import os
 from pathlib import Path
 import sys
-sys.path.insert(0, "/mnt/c/Capstone-Project/proactive-spark-Big_Data_Analysis-")
+
+repo = Path(os.environ["REPO_DIR"]).resolve()
+sys.path.insert(0, str(repo))
 from model.build_dataset import _load_webui_map, parse_event_log
 from telemetry.config import load_cluster_config
 
-repo = Path("/mnt/c/Capstone-Project/proactive-spark-Big_Data_Analysis-")
 cfg = load_cluster_config(repo / "cluster" / "cluster.env")
 webui_map = _load_webui_map(repo / "cluster" / "cluster.env")
 host_map = {n.host: nid for nid, n in cfg.nodes.items()}

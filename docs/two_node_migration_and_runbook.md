@@ -60,123 +60,86 @@ uv pip install --python ~/bigdata/venv/bin/python -r requirements.txt
 ```
 *(If transferring the pre-trained models without re-running Phase 4, copy `data/models/*.joblib` and `data/dataset/clean_baselines.json` onto Laptop 1.)*
 
-### Step 2: Update Single Source of Truth (`cluster/cluster.env`)
-Right now `cluster/cluster.env` uses `127.0.0.1` (`n1`), `127.0.0.2` (`n2`), and `localhost` (`Master` / `HDFS`). Update both laptops' `cluster/cluster.env` as follows:
+### Step 2: Configure `cluster/cluster.env` and `cluster/local.env`
+The repository is now pre-configured for **`CLUSTER_MODE="two_node"`** with this laptop (`VilasithPC`) as the **Main Node (`n1`)** and the second laptop as the **Worker Node (`n2`)**.
 
-| Variable | Pseudo-Node Value (Current) | Two-Laptop Value |
+Per-laptop role selection lives in the gitignored file `cluster/local.env` (sourced via `cluster/common.sh` and `telemetry/config.py`):
+- **Main laptop (this laptop):** already has `cluster/local.env` with `NODE_ROLE="main"`.
+- **Worker laptop (second laptop):** copy `cluster/local.env.example` to `cluster/local.env` (`NODE_ROLE="worker"`).
+
+On **both** laptops, verify/fill in these fields in `cluster/cluster.env`:
+
+| Variable | Main Laptop (`n1`, this laptop) | Notes |
 |---|---|---|
-| `CLUSTER_MODE` | `"pseudo"` | `"two_node"` |
-| `HDFS_DEFAULT_FS` | `"hdfs://localhost:9000"` | `"hdfs://<LAPTOP1_IP>:9000"` |
-| `HDFS_REPLICATION` | `"1"` | **`"2"`** *(enables local-read clones & DataNode kill)* |
-| `SPARK_MASTER_HOST` | `"localhost"` | `"<LAPTOP1_IP>"` |
-| `SPARK_LOCAL_IP` | `"127.0.0.1"` | `"<LAPTOP1_IP>"` on Laptop 1; `"<LAPTOP2_IP>"` on Laptop 2 |
-| `NODE1_HOST` | `"127.0.0.1"` | `"<LAPTOP1_IP>"` |
-| `NODE2_HOST` | `"127.0.0.2"` | `"<LAPTOP2_IP>"` |
-| `NODE1_CPUS` | `"0-3"` | Core range assigned to Worker 1 on Laptop 1 (e.g., `"0-3"`) |
-| `NODE2_CPUS` | `"4-7"` | Core range assigned to Worker 2 on Laptop 2 (e.g., `"0-3"`) |
-| `SYSTEM_CPUS` | `"8-15"` | Remaining cores on each laptop for OS/HDFS/Master/Collector (e.g., `"4-7"` or `"8-15"`) |
+| `CLUSTER_MODE` | `"two_node"` | Enables multi-host HDFS/Spark/SSH orchestration |
+| `MAIN_HOST` | `"11.12.2.172"` | Update if your LAN/hotspot IP changes |
+| `NODE1_SSH_USER` | `"vilasith"` | Linux/WSL2 username on main laptop |
+| `NODE2_HOST` | `"WORKER_LAPTOP_IP"` | **Replace** with worker laptop's LAN IP |
+| `NODE2_SSH_USER` | `"WORKER_SSH_USER"` | **Replace** with worker laptop's Linux/WSL2 username |
+| `NODE2_REPO_DIR` | `"$HOME/Capstone-Project/proactive-spark-Big_Data_Analysis-"` | Path to the cloned repo on the worker laptop |
+| `HDFS_REPLICATION` | `"2"` | Enables local-read clones & DataNode-kill fault tolerance |
+| `NODE1_CPUS` / `NODE1_SYSTEM_CPUS` | `"0-3"` / `"8-15"` | Main laptop core pinning |
+| `NODE2_CPUS` / `NODE2_SYSTEM_CPUS` | `"0-3"` / `"4-7"` | Worker laptop core pinning (auto-clamped to `nproc`) |
 
-> **Important:** `cluster.env` is sourced by **every** script (`setup_hdfs.sh`, `setup_spark.sh`, `telemetry/config.py`, `telemetry/collector.py`, `model/build_dataset.py`, `policy/live_controller.py`, `policy/eval_phase8.py`), so nothing in Python code needs hard-coded IPs.
+> **Important:** `cluster.env` + `local.env` are loaded by `cluster/common.sh` (all bash scripts) and `telemetry/config.py` (all Python scripts), so `SPARK_LOCAL_IP`, `SYSTEM_CPUS`, and `NODE_ROLE` resolve automatically per laptop. Also note: if Cloudflare WARP (`172.16.0.2`) or Wi-Fi AP/client isolation is active on campus Wi-Fi, pause WARP or connect both laptops via Ethernet / a shared mobile hotspot.
 
 ### Step 3: Set Up & Start Multi-Node HDFS (`replication = 2`)
-1. **On Laptop 1 (NameNode + DataNode 1):**
+1. **On Laptop 1 (Main = NameNode + DataNode 1):**
    ```bash
-   ./cluster/setup_hdfs.sh
-   echo -e "<LAPTOP1_IP>\n<LAPTOP2_IP>" > "$HOME/bigdata/hadoop-3.3.6/etc/hadoop/workers"
-   ```
-   Ensure `$HADOOP_CONF_DIR/hdfs-site.xml` binds NameNode RPC cleanly on all interfaces (add `dfs.namenode.rpc-bind-host` = `0.0.0.0` if needed), then start NameNode + DataNode 1:
-   ```bash
+   ./cluster/setup_hdfs.sh --role main
    ./cluster/hdfs.sh start
-   hdfs dfsadmin -safemode wait
-   hdfs dfs -mkdir -p /spark-logs /datasets /telemetry/raw /telemetry/parquet
+   ~/bigdata/hadoop-3.3.6/bin/hdfs dfsadmin -safemode wait
+   ~/bigdata/hadoop-3.3.6/bin/hdfs dfs -mkdir -p /spark-logs /datasets /telemetry/raw /telemetry/parquet
+   # If reusing existing pseudo-mode HDFS files, raise their replication factor to 2:
+   ~/bigdata/hadoop-3.3.6/bin/hdfs dfs -setrep -R 2 /
    ```
-2. **On Laptop 2 (DataNode 2 only):**
-   Run `./cluster/setup_hdfs.sh` to install Hadoop and write `core-site.xml` / `hdfs-site.xml`, **wipe any local namenode state** (so Laptop 2 does not act as a separate NameNode), and start **only** DataNode:
+2. **On Laptop 2 (Worker = DataNode 2 only):**
+   `./cluster/setup_hdfs.sh --role worker` skips NameNode formatting, binds DataNode on `0.0.0.0`, and points `fs.defaultFS` to Laptop 1:
    ```bash
-   ./cluster/setup_hdfs.sh
-   rm -rf ~/bigdata/hdfs/namenode/*
-   source cluster/cluster.env
-   export JAVA_HOME HADOOP_HOME HADOOP_CONF_DIR
-   taskset -c "$SYSTEM_CPUS" "$HADOOP_HOME/bin/hdfs" --daemon start datanode
+   ./cluster/setup_hdfs.sh --role worker
+   ./cluster/hdfs.sh start
    ```
+   *(Once passwordless SSH is set up, Laptop 1 can also start/stop both DataNodes with `./cluster/hdfs.sh start-all` and `./cluster/hdfs.sh stop-all`.)*
 3. **Verify 2 Live DataNodes from Laptop 1:**
    ```bash
    ~/bigdata/hadoop-3.3.6/bin/hdfs dfsadmin -report
    ```
-   Confirm **`Live datanodes (2)`** (`<LAPTOP1_IP>` and `<LAPTOP2_IP>`).
+   Confirm **`Live datanodes (2)`** (`<MAIN_HOST>` and `<NODE2_HOST>`).
 
 ### Step 4: Set Up & Start Two-Laptop Spark Standalone
-1. Run on **both laptops**:
+1. Run on **both laptops** (with `cluster/local.env` set to `main` on Laptop 1 and `worker` on Laptop 2):
    ```bash
    ./cluster/setup_spark.sh
    ```
-   *(Double-check `SPARK_LOCAL_IP` on Laptop 2 points to `<LAPTOP2_IP>` in `spark-env.sh`!)*
-2. Configure `$SPARK_HOME/conf/workers` on **Laptop 1**:
-   ```bash
-   echo -e "<LAPTOP1_IP>\n<LAPTOP2_IP>" > "$HOME/bigdata/spark-3.5.5-bin-hadoop3/conf/workers"
-   ```
-3. **Start Master + Worker `n1` on Laptop 1, and Worker `n2` on Laptop 2:**
-   - **On Laptop 1:**
+   This writes `SPARK_LOCAL_IP`, `SPARK_PUBLIC_DNS`, `spark.driver.host`, and `$SPARK_HOME/conf/workers` automatically.
+2. **Start Spark Master + Worker `n1` on Laptop 1 and Worker `n2` on Laptop 2:**
+   - Either run on each laptop separately:
+     - Laptop 1: `./cluster/spark.sh start`
+     - Laptop 2: `./cluster/spark.sh start`
+   - Or run once from Laptop 1 (via SSH):
      ```bash
-     source cluster/cluster.env
-     export JAVA_HOME HADOOP_HOME HADOOP_CONF_DIR SPARK_HOME
-     taskset -c "$SYSTEM_CPUS" "$SPARK_HOME/sbin/start-master.sh"
-     taskset -c "$NODE1_CPUS" "$SPARK_HOME/sbin/spark-daemon.sh" start \
-       org.apache.spark.deploy.worker.Worker "$NODE1_WORKER_INSTANCE" \
-       --host "$NODE1_HOST" --webui-port "$NODE1_WORKER_WEBUI_PORT" --port "$NODE1_WORKER_PORT" \
-       -c "$NODE1_CORES" -m "$NODE1_WORKER_MEMORY" "$SPARK_MASTER_URL"
+     ./cluster/spark.sh start-all
      ```
-   - **On Laptop 2 (directly or via `ssh <USER>@<LAPTOP2_IP>`):**
-     ```bash
-     source cluster/cluster.env
-     export JAVA_HOME HADOOP_HOME HADOOP_CONF_DIR SPARK_HOME
-     taskset -c "$NODE2_CPUS" "$SPARK_HOME/sbin/spark-daemon.sh" start \
-       org.apache.spark.deploy.worker.Worker "$NODE2_WORKER_INSTANCE" \
-       --host "$NODE2_HOST" --webui-port "$NODE2_WORKER_WEBUI_PORT" --port "$NODE2_WORKER_PORT" \
-       -c "$NODE2_CORES" -m "$NODE2_WORKER_MEMORY" "$SPARK_MASTER_URL"
-     ```
-4. **Verify Two-Laptop Smoke Test from Laptop 1:**
+3. **Verify Two-Laptop Smoke Test from Laptop 1:**
    ```bash
-   curl -s "http://${SPARK_MASTER_HOST}:8080/json/" | python3 -m json.tool | head -n 30
+   ./cluster/spark.sh status
    taskset -c "$SYSTEM_CPUS" ~/bigdata/spark-3.5.5-bin-hadoop3/bin/spark-submit cluster/smoke_test.py
    ```
-   Confirm `Workers: 2 ALIVE` in Spark Master UI (`http://<LAPTOP1_IP>:8080`) and both executors register under `<LAPTOP1_IP>` and `<LAPTOP2_IP>`.
+   Confirm `Workers: 2 ALIVE` in Spark Master UI (`http://<MAIN_HOST>:8080`) and both executors register under `<MAIN_HOST>` (`n1`) and `<NODE2_HOST>` (`n2`).
 
 ---
 
-## 3. Running Telemetry & Interference Across Two Laptops
+## 3. Running Telemetry, Experiments & Interference Across Two Laptops
 
-Because `cluster/spark.sh` and `experiments/run_experiment.sh` currently spawn both `collector.py` instances and `interference.sh` locally on one host, for two physical laptops start per-node collectors/interference on the target machine via SSH:
-
-1. **Start Per-Node Telemetry Collectors (`1.0 Hz` uploading directly to shared HDFS):**
-   - On **Laptop 1 (`n1`):**
-     ```bash
-     source cluster/cluster.env
-     export JAVA_HOME HADOOP_HOME HADOOP_CONF_DIR
-     taskset -c "$SYSTEM_CPUS" ~/bigdata/venv/bin/python telemetry/collector.py \
-       --node-id n1 --run-tag "<RUN_TAG>" --interval 1.0 \
-       --output-dir data/telemetry/raw --cluster-env cluster/cluster.env --upload-hdfs &
-     ```
-   - On **Laptop 2 (`n2`) via SSH from Laptop 1:**
-     ```bash
-     ssh <USER>@<LAPTOP2_IP> "cd ~/Capstone-Project/proactive-spark-Big_Data_Analysis- && \
-       source cluster/cluster.env && export JAVA_HOME HADOOP_HOME HADOOP_CONF_DIR && \
-       taskset -c \$SYSTEM_CPUS ~/bigdata/venv/bin/python telemetry/collector.py \
-       --node-id n2 --run-tag '<RUN_TAG>' --interval 1.0 \
-       --output-dir data/telemetry/raw --cluster-env cluster/cluster.env --upload-hdfs" &
-     ```
-   Wait **`15 s`** (`PRE_LAUNCH_S=15`) before calling `spark-submit` so every task has a full `[t0 - 15s, t0]` pre-launch window.
-
-2. **Optional Real Multi-Node Interference Profiles (On Laptop 2 via SSH):**
-   - **CPU contention (same as single-laptop):**
-     `ssh <USER>@<LAPTOP2_IP> "cd ~/Capstone-Project/proactive-spark-Big_Data_Analysis- && ./experiments/interference.sh start n2 cpu_contend"`
-   - **Disk I/O contention (two-laptop only):**
-     `ssh <USER>@<LAPTOP2_IP> "stress-ng --hdd 4 --hdd-bytes 1G --timeout 120s &"`
-   - **Network delay/packet-loss contention (two-laptop only):**
-     `ssh <USER>@<LAPTOP2_IP> "sudo tc qdisc add dev <ETH_OR_WLAN_IF> root netem delay 50ms 15ms loss 2%"`
-     *(Remove afterward with `sudo tc qdisc del dev <IF> root`.)*
-   - **DataNode-Kill Fault-Tolerance Demo (`dfs.replication=2` required):**
-     During a running Spark job on Laptop 1, stop DataNode 2 (`ssh <USER>@<LAPTOP2_IP> "~/bigdata/hadoop-3.3.6/bin/hdfs --daemon stop datanode"`). Spark reads replicated blocks cleanly from Laptop 1 without job failure.
+`experiments/run_experiment.sh`, `experiments/run_hibench.sh`, `experiments/run_live_demo.sh`, and `experiments/interference.sh` are now two-node aware when `CLUSTER_MODE="two_node"`:
+- `./experiments/run_experiment.sh wordcount small cpu_contend off r01_2n n2` automatically starts `n1` telemetry locally, starts `n2` telemetry on Laptop 2 via SSH, triggers `stress-ng` on Laptop 2 (`NODE2_CPUS`) via SSH, submits the Spark job from Laptop 1, and waits for both collectors to upload JSONL to HDFS.
+- **Disk I/O contention (two-laptop):**
+  `./experiments/interference.sh start n2 disk_contend` (or pass `disk_contend` to `run_experiment.sh`) runs `stress-ng --hdd 4 --hdd-bytes 512M` on Laptop 2 via SSH.
+- **Network delay/packet-loss contention (two-laptop only):**
+  `ssh <NODE2_SSH_USER>@<NODE2_HOST> "sudo tc qdisc add dev <ETH_OR_WLAN_IF> root netem delay 50ms 15ms loss 2%"`
+  *(Remove afterward with `sudo tc qdisc del dev <IF> root`.)*
+- **DataNode-Kill Fault-Tolerance Demo (`dfs.replication=2` required):**
+  During a running Spark job on Laptop 1, stop DataNode 2 (`./cluster/hdfs.sh stop` on Laptop 2, or `ssh <NODE2_SSH_USER>@<NODE2_HOST> "cd <NODE2_REPO_DIR> && ./cluster/hdfs.sh stop"`). Spark reads replicated blocks cleanly from Laptop 1 without job failure.
 
 ---
 

@@ -129,11 +129,33 @@ Because upstream `Intel-bigdata/HiBench` targets Scala 2.11 / legacy Spark and r
 
 - Built `dashboard/api.py` (FastAPI REST API + interactive web UI on port `8501`: `/health`, `/api/overview`, `/api/live`, `POST /api/predict`, `/api/figures/*`), `dashboard/streamlit_app.py` (multi-tab analytics & what-if playground on port `8502`), and `dashboard/run_dashboards.sh`. Verified live HTTP `200 OK` responses across all endpoints (`p_xgb = 0.9514` contended → `CLONE`; `0.0452` clean → `NO CLONE`).
 
+### 5.7 Physical Two-Laptop Cluster Deployment & Verification (`CLUSTER_MODE="two_node"`)
+
+To validate the single-config abstraction beyond single-laptop pseudo-nodes, we deployed and verified the cluster across **two physical WSL2 Ubuntu laptops** over a shared `172.16.71.0/24` LAN (`dfs.replication=2`):
+- **Topology & Role Abstraction (`cluster/cluster.env`, `cluster/local.env`, `cluster/common.sh`):**
+  - **Main (`n1`, `172.16.71.18:7078`, user `vilasith`):** HDFS NameNode + DataNode 1, Spark Master (`:7077`), Worker `n1` (`4` cores, `3g`), Driver, and local `1.0 Hz` telemetry collector.
+  - **Worker (`n2`, `172.16.71.100:7079`, user `e_ritesh`):** HDFS DataNode 2, Spark Worker `n2` (`4` cores, `3g`), and SSH-dispatched `collector.py` / `stress-ng` interference (`cpu_contend`, `disk_contend`).
+- **Multi-Host Bring-Up Fixes Resolved:**
+  1. *Network isolation & DNS stalls:* Bypassed campus Wi-Fi (`11.12.0.0/19`) client isolation via a non-isolated `172.16.71.0/24` hotspot with inbound Windows Firewall allow rules and Cloudflare WARP disabled; added `/etc/hosts` mappings on both laptops to eliminate `20–40 s` Hadoop reverse-DNS RPC stalls (`150 s` safe-mode delay).
+  2. *Multi-user PySpark executor path (`cluster/setup_spark.sh`):* Hardcoding `PYSPARK_PYTHON="/home/vilasith/bigdata/venv/bin/python"` broke executors on `e_ritesh`; updated `spark-env.sh` to prepend each node's `${VENV_DIR}/bin` to `PATH` and set `PYSPARK_PYTHON="python3.11"`.
+  3. *Multi-user HDFS permissions & SSH backgrounding:* Enabled `dfs.permissions.enabled=false` (`setup_hdfs.sh`) and `hdfs dfs -chmod -R 777 /telemetry /spark-logs` so `e_ritesh` can write `n2` telemetry to HDFS; fixed `&& ... &` bash precedence in `run_experiment.sh`/`run_hibench.sh`/`run_live_demo.sh` using `; setsid ...` so SSH channels return immediately; updated `telemetry/collector.py` (`upload_to_hdfs`) to run `hdfs dfs -put -f` from `local_path.parent` using the basename so spaces in OneDrive paths do not break FsShell.
+- **Verified Two-Laptop Results:**
+  - **Cluster smoke test (`cluster/smoke_test.py`):** `hdfs.sh status` showed `Live datanodes (2)`, `spark.sh status` showed `aliveworkers: 2` (`8` cores, `6,144 MB`), and `smoke_test.py` completed `16/16` tasks in `4.69 s` across both laptops (`12` tasks on `172.16.71.18`, `4` tasks on `172.16.71.100`).
+  - **Three live `wordcount small` (`spec=off`) runs with remote SSH telemetry & interference (`3m 58s` total wall time):**
+
+| Run | Interference on `n2` | `wall_s` | `workload_s` | `n1` (`172.16.71.18`) tasks / med / max | `n2` (`172.16.71.100`) tasks / med / max | `app_id` |
+|---|---|---:|---:|---|---|---|
+| `r01_2n` | `none` | `43.264 s` | `13.880 s` | `64` / `377.5 ms` / `1,778 ms` | `9` / `3,811.0 ms` / `4,814 ms` | `app-20261219051752-0001` |
+| `r02_2n` | `cpu_contend` | `43.340 s` | `6.902 s` | `69` / `152.0 ms` / `1,351 ms` | `4` / `4,464.5 ms` / `4,567 ms` | `app-20261219051915-0002` |
+| `r03_2n` | `disk_contend` | `35.965 s` | `9.734 s` | `50` / `341.0 ms` / `1,622 ms` | `23` / `928.0 ms` / `4,504 ms` | `app-20261219052037-0003` |
+
+  All 6 `1.0 Hz` telemetry JSONL files (`node=n1` and `node=n2`, replication `2`) and 3 Spark event logs were verified in HDFS. Notably, `n2` ran ~`10×` slower per task than `n1` even under `none` (real hardware heterogeneity), so under `cpu_contend` (`r02_2n`) `n1` absorbed `69/73` tasks and finished faster overall (`6.902 s` vs. `13.880 s`).
+
 ---
 
 ## 6. Key Findings, Limitations & Honest Caveats
 
 1. **Work-conserving tail scheduling matters:** Cloning onto healthy nodes *before* pending unstarted tasks drain (and/or gating the slower node) hurt job times on moderate interference (`cpu_medium`/`cpu_heavy`) by starving healthy slots of normal work. Work-conserving proactive cloning (`proposed_tail`) lets healthy nodes drain pending work first and triggers proactive clones immediately when pending empties—avoiding Spark's `75%` + `1.5×` reactive wait and eliminating clean-run false clones (`0.000 s` clean waste for $\lambda \ge 0.80$ vs `1.30–1.47 s` across reactive baselines).
 2. **Magnitude of gain over reactive Spark:** On `24`-partition stages across `2` pseudo-nodes, the healthy node (`n1`) already processes ~`83%` of tasks while `n2` handles `4` tasks, so reactive `spark_default` already captures most of the raw makespan reduction (`8.548 s → 7.815 s`). The proactive policy yields a statistically significant additional speedup (`7.815 s → 7.714 s`, Wilcoxon $p = 0.0048$) **while simultaneously cutting wasted task-seconds** at $\lambda = 1.50\text{–}2.00$ (`262.7 s → 249.9–252.6 s`, interfered Wilcoxon $p \le 0.021$) and offering an explicit $\lambda$ knob down to `112.4–113.2 s` waste (`-57%`).
-3. **Single-laptop scope:** Only CPU/GC contention can target a single pseudo-node (`n1` vs `n2`); disk (`stress-ng --hdd`), network (`tc netem`), `dfs.replication=2`, and the DataNode-kill fault-tolerance demo require the two-laptop cluster migration described in `docs/plan.md` Section 5.
+3. **Pseudo-node vs. two-laptop scope:** The full `125`-run training/evaluation grid and `27`-run Phase 8 benchmark ran on the controlled two-pseudo-node testbed (identical hardware per node). Section 5.7 verified physical two-laptop HDFS (`replication=2`), Spark execution, remote SSH telemetry, and `cpu_contend` / `disk_contend` interference, exposing real cross-laptop hardware heterogeneity (`n2` slower than `n1` even when idle); network `tc netem` injection and the live DataNode-kill fault-tolerance demo remain scripted in `docs/two_node_migration_and_runbook.md` for interactive demonstration.
 4. **External tooling scope:** Upstream `Intel-bigdata/HiBench` Scala 2.11 assembly requires Maven and was substituted cleanly with Spark-3.5.5-native HiBench equivalents (`experiments/hibench_suite.py`). Chrome DevTools remote debugging was not active for live visual browser inspection, so the FastAPI & Streamlit dashboards were verified via `TestClient` and live HTTP `200 OK` checks.

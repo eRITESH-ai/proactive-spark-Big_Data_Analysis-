@@ -11,6 +11,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from policy.risk_budget import WasteBudgetController  # noqa: E402
+
 
 @dataclass
 class Attempt:
@@ -44,11 +47,14 @@ def simulate_stage(
     lam: float = 0.25,
     slots_per_node: int = 4,
     proactive_priority: str = "after_pending",
+    budget_ctrl: WasteBudgetController | None = None,
+    wrangler_thr: float = 0.50,
+    dolly_budget_frac: float = 0.25,
 ) -> dict[str, Any]:
     """Discrete-event simulation of one Spark stage with 4 slots per node and kill-on-first-completion."""
     tasks = stage_df[stage_df["killed"] == 0].sort_values(["launch_time_ms", "partition_id"]).reset_index(drop=True)
     if tasks.empty:
-        return {"makespan_ms": 0.0, "wasted_ms": 0.0, "clones": 0, "killed_orig": 0, "killed_clone": 0}
+        return {"makespan_ms": 0.0, "wasted_ms": 0.0, "good_ms": 0.0, "clones": 0, "killed_orig": 0, "killed_clone": 0}
 
     n_tasks = len(tasks)
     nodes = ("n1", "n2")
@@ -75,14 +81,45 @@ def simulate_stage(
     costs_other = tasks["est_cost_if_other_s"].astype(float).tolist()
     est_other_ms = tasks["est_d_other_ms"].astype(float).tolist()
 
+    conf_savings_orig = tasks["conformal_saving_s"].astype(float).tolist() if "conformal_saving_s" in tasks.columns else savings_orig
+    conf_costs_orig = tasks["conformal_cost_s"].astype(float).tolist() if "conformal_cost_s" in tasks.columns else costs_orig
+    conf_savings_other = tasks["conformal_saving_if_other_s"].astype(float).tolist() if "conformal_saving_if_other_s" in tasks.columns else savings_other
+    conf_costs_other = tasks["conformal_cost_if_other_s"].astype(float).tolist() if "conformal_cost_if_other_s" in tasks.columns else costs_other
+
+    p_orig = tasks["pred_prob_straggler"].astype(float).tolist() if "pred_prob_straggler" in tasks.columns else [0.0] * n_tasks
+    p_other = tasks["pred_prob_other"].astype(float).tolist() if "pred_prob_other" in tasks.columns else [0.0] * n_tasks
+
+    dolly_max_clones = max(1, int(math.ceil(dolly_budget_frac * n_tasks)))
+    dolly_queued = 0
+
     def is_proactive_approved(ti: int, running_node: str) -> bool:
-        if policy != "proposed_proactive":
+        nonlocal dolly_queued
+        if policy == "proposed_proactive":
+            s_val, c_val = (savings_orig[ti], costs_orig[ti]) if running_node == orig_nodes[ti] else (savings_other[ti], costs_other[ti])
+            return s_val > lam * max(c_val, 1e-6)
+        if policy == "proposed_conformal":
+            s_val, c_val = (conf_savings_orig[ti], conf_costs_orig[ti]) if running_node == orig_nodes[ti] else (conf_savings_other[ti], conf_costs_other[ti])
+            return s_val > lam * max(c_val, 1e-6)
+        if policy == "proposed_budget":
+            s_val, c_val = (conf_savings_orig[ti], conf_costs_orig[ti]) if running_node == orig_nodes[ti] else (conf_savings_other[ti], conf_costs_other[ti])
+            if budget_ctrl is not None:
+                return budget_ctrl.approve_clone(s_val, c_val)
+            return s_val > lam * max(c_val, 1e-6)
+        if policy == "wrangler":
+            prob = p_orig[ti] if running_node == orig_nodes[ti] else p_other[ti]
+            return prob >= wrangler_thr
+        if policy == "dolly":
+            if dolly_queued < dolly_max_clones:
+                dolly_queued += 1
+                return True
             return False
-        if running_node == orig_nodes[ti]:
-            s_val, c_val = savings_orig[ti], costs_orig[ti]
-        else:
-            s_val, c_val = savings_other[ti], costs_other[ti]
-        return s_val > lam * max(c_val, 1e-6)
+        if policy == "oracle":
+            d_run = orig_durs[ti] if running_node == orig_nodes[ti] else other_durs[ti]
+            d_alt = other_durs[ti] if running_node == orig_nodes[ti] else orig_durs[ti]
+            saving = max(0.0, d_run - d_alt)
+            cost = min(d_run, d_alt)
+            return saving > lam * max(cost, 1.0)
+        return False
 
     # Discrete-event state
     t = 0.0
@@ -95,8 +132,10 @@ def simulate_stage(
     completed_tasks: set[int] = set()
     clones_launched = 0
     wasted_ms = 0.0
+    good_ms = 0.0
     killed_orig = 0
     killed_clone = 0
+    stage_attempt_wasted: dict[int, float] = {}
 
     def has_attempt_on_node(ti: int, node: str) -> bool:
         return any(a.node == node for a in task_attempts[ti])
@@ -120,7 +159,7 @@ def simulate_stage(
                 if dispatched:
                     continue
 
-            # Option 2: normal pending tasks (skip if node is gated after proactive clone-kill)
+            # Option 2: normal pending tasks (skip if node is gated after proactive clone-kill or placement avoidance)
             if node not in gated_nodes:
                 chosen_idx = None
                 for idx, ti in enumerate(pending):
@@ -130,7 +169,14 @@ def simulate_stage(
                 if chosen_idx is None and pending:
                     chosen_idx = 0
                 if chosen_idx is not None:
-                    ti = pending.pop(chosen_idx)
+                    ti = pending[chosen_idx]
+                    # Placement avoidance: defer task off degraded node whenever other node is predicted healthy
+                    if policy == "placement_avoidance":
+                        p_here = p_orig[ti] if node == orig_nodes[ti] else p_other[ti]
+                        p_alt = p_other[ti] if node == orig_nodes[ti] else p_orig[ti]
+                        if p_here >= wrangler_thr and p_alt < wrangler_thr:
+                            break
+                    pending.pop(chosen_idx)
                     dur = orig_durs[ti] if node == orig_nodes[ti] else other_durs[ti]
                     att = Attempt(ti, node, now_ms, dur, now_ms + dur, speculative=False)
                     running[node].append(att)
@@ -159,6 +205,59 @@ def simulate_stage(
 
     def reactive_check(now_ms: float) -> None:
         nonlocal clones_launched
+        if policy == "late":
+            # LATE (Zaharia et al., OSDI 2008): progress-rate estimation + SlowTaskThreshold + SlowNodeThreshold + SpeculativeCap
+            active_clones = sum(1 for n in nodes for a in running[n] if a.speculative)
+            spec_cap = max(1, int(math.floor(0.25 * slots_per_node * len(nodes))))
+            if active_clones >= spec_cap or len(completed_durs) < max(2, int(0.25 * n_tasks)):
+                return
+
+            # Compute current running progress rates: progress = elapsed / duration_ms
+            running_rates: list[tuple[float, float, Attempt]] = []
+            node_rates: dict[str, list[float]] = {n: [] for n in nodes}
+            for node in nodes:
+                for att in running[node]:
+                    elapsed = max(1.0, now_ms - att.start_ms)
+                    prog = min(0.999, elapsed / max(att.duration_ms, 1.0))
+                    rate = prog / elapsed
+                    node_rates[node].append(rate)
+                    running_rates.append((prog, rate, att))
+            if not running_rates:
+                return
+            all_rates = np.asarray([r for _, r, _ in running_rates], dtype=float)
+            mean_rate = float(np.mean(all_rates))
+            std_rate = float(np.std(all_rates))
+            slow_task_thr = max(1e-9, mean_rate - 0.5 * std_rate)
+            slow_node_thr = max(1e-9, mean_rate - 0.25 * std_rate)
+
+            # Fast nodes only
+            fast_nodes = set()
+            for node in nodes:
+                if not node_rates[node] or float(np.mean(node_rates[node])) >= slow_node_thr:
+                    fast_nodes.add(node)
+
+            late_cands: list[tuple[float, Attempt]] = []
+            for prog, rate, att in running_rates:
+                elapsed = now_ms - att.start_ms
+                if len(task_attempts[att.task_idx]) > 1 or elapsed < 250.0:
+                    continue
+                if rate < slow_task_thr:
+                    tte = (1.0 - prog) / max(rate, 1e-9)
+                    late_cands.append((tte, att))
+            late_cands.sort(key=lambda x: x[0], reverse=True)
+            for _tte, att in late_cands:
+                if active_clones >= spec_cap:
+                    break
+                other_n = "n2" if att.node == "n1" else "n1"
+                if other_n in fast_nodes and len(running[other_n]) < slots_per_node and not has_attempt_on_node(att.task_idx, other_n):
+                    dur = other_durs[att.task_idx] if other_n != orig_nodes[att.task_idx] else orig_durs[att.task_idx]
+                    clone = Attempt(att.task_idx, other_n, now_ms, dur, now_ms + dur, speculative=True)
+                    running[other_n].append(clone)
+                    task_attempts[att.task_idx].append(clone)
+                    clones_launched += 1
+                    active_clones += 1
+            return
+
         if policy not in ("spark_default", "spark_tuned", "base_paper", "cbase_reactive"):
             return
         if policy == "spark_default":
@@ -219,7 +318,7 @@ def simulate_stage(
     for n in nodes:
         dispatch_node(n, t)
 
-    next_spec_tick = 100.0 if policy in ("spark_default", "spark_tuned", "base_paper", "cbase_reactive") else float("inf")
+    next_spec_tick = 100.0 if policy in ("spark_default", "spark_tuned", "base_paper", "cbase_reactive", "late") else float("inf")
 
     while len(completed_tasks) < n_tasks:
         next_finish = min(
@@ -241,17 +340,27 @@ def simulate_stage(
                         if ti not in completed_tasks:
                             completed_tasks.add(ti)
                             completed_durs.append(att.duration_ms)
+                            good_ms += att.duration_ms
                             # Kill all other active attempts for ti
+                            task_wasted = 0.0
                             for other_att in task_attempts[ti]:
                                 if other_att is not att and not other_att.finished and not other_att.killed:
                                     other_att.killed = True
-                                    wasted_ms += max(0.0, t - other_att.start_ms)
+                                    w_ms = max(0.0, t - other_att.start_ms)
+                                    wasted_ms += w_ms
+                                    task_wasted += w_ms
                                     if other_att.speculative:
                                         killed_clone += 1
                                     else:
                                         killed_orig += 1
-                                        if policy == "proposed_proactive" and proactive_priority == "immediate_gate" and len(gated_nodes) == 0:
+                                        if policy in ("proposed_proactive", "proposed_conformal", "proposed_budget") and proactive_priority == "immediate_gate" and len(gated_nodes) == 0:
                                             gated_nodes.add(other_att.node)
+                            if budget_ctrl is not None and policy == "proposed_budget":
+                                budget_ctrl.observe_completion(
+                                    task_dur_s=att.duration_ms / 1000.0,
+                                    wasted_s=task_wasted / 1000.0,
+                                    was_clone_decision=(len(task_attempts[ti]) > 1),
+                                )
                             # Remove killed attempts from running lists
                             for nn in nodes:
                                 running[nn] = [a for a in running[nn] if not a.killed]
@@ -272,6 +381,7 @@ def simulate_stage(
     return {
         "makespan_ms": round(t, 2),
         "wasted_ms": round(wasted_ms, 2),
+        "good_ms": round(good_ms, 2),
         "clones": clones_launched,
         "killed_orig": killed_orig,
         "killed_clone": killed_clone,
@@ -283,17 +393,30 @@ def simulate_run(
     policy: str,
     lam: float = 0.25,
     proactive_priority: str = "after_pending",
+    budget_ctrl: WasteBudgetController | None = None,
+    wrangler_thr: float = 0.50,
+    dolly_budget_frac: float = 0.25,
 ) -> dict[str, Any]:
     total_makespan_ms = 0.0
     total_wasted_ms = 0.0
+    total_good_ms = 0.0
     total_clones = 0
     total_killed_orig = 0
     total_killed_clone = 0
 
     for _sid, stage_df in run_df.groupby("stage_idx"):
-        res = simulate_stage(stage_df, policy=policy, lam=lam, proactive_priority=proactive_priority)
+        res = simulate_stage(
+            stage_df,
+            policy=policy,
+            lam=lam,
+            proactive_priority=proactive_priority,
+            budget_ctrl=budget_ctrl,
+            wrangler_thr=wrangler_thr,
+            dolly_budget_frac=dolly_budget_frac,
+        )
         total_makespan_ms += res["makespan_ms"]
         total_wasted_ms += res["wasted_ms"]
+        total_good_ms += res["good_ms"]
         total_clones += res["clones"]
         total_killed_orig += res["killed_orig"]
         total_killed_clone += res["killed_clone"]
@@ -301,6 +424,7 @@ def simulate_run(
     return {
         "sim_job_time_s": round(total_makespan_ms / 1000.0, 3),
         "sim_wasted_task_s": round(total_wasted_ms / 1000.0, 3),
+        "sim_good_task_s": round(total_good_ms / 1000.0, 3),
         "sim_clones": total_clones,
         "killed_orig": total_killed_orig,
         "killed_clone": total_killed_clone,

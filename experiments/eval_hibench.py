@@ -27,65 +27,94 @@ from model.build_dataset import (  # noqa: E402
     load_telemetry_df,
     parse_event_log,
 )
-from model.features import build_feature_matrix  # noqa: E402
+from model.features import build_duration_feature_matrix, build_feature_matrix  # noqa: E402
 from policy.duration_model import make_other_node_df  # noqa: E402
 from policy.replay_sim import simulate_run  # noqa: E402
+from policy.risk_budget import WasteBudgetController  # noqa: E402
 from telemetry.config import load_cluster_config  # noqa: E402
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Out-of-domain evaluation on HiBench workloads.")
     parser.add_argument("--repo-dir", default=str(Path(__file__).resolve().parent.parent))
+    parser.add_argument("--from-parquet", action="store_true", help="Score cached data/hibench/hibench_tasks.parquet without HDFS.")
     args = parser.parse_args()
 
     repo_dir = Path(args.repo_dir).resolve()
-    cluster_env = repo_dir / "cluster" / "cluster.env"
-    cfg = load_cluster_config(cluster_env)
-    webui_map = _load_webui_map(cluster_env)
-    host_map = {n.host: nid for nid, n in cfg.nodes.items()}
+    if args.from_parquet:
+        joined_df = pd.read_parquet(repo_dir / "data" / "hibench" / "hibench_tasks.parquet")
+        run_meta_rows = []
+        run_files = sorted((repo_dir / "data" / "hibench" / "runs").glob("*.json"))
+        if run_files:
+            for rf in run_files:
+                meta = json.loads(rf.read_text(encoding="utf-8"))
+                if int(meta.get("exit_code", 1)) == 0:
+                    run_meta_rows.append(meta)
+        elif (repo_dir / "data" / "hibench" / "hibench_summary.json").exists():
+            prev = json.loads((repo_dir / "data" / "hibench" / "hibench_summary.json").read_text(encoding="utf-8"))
+            run_meta_rows = prev.get("live_runs", [])
+    else:
+        cluster_env = repo_dir / "cluster" / "cluster.env"
+        cfg = load_cluster_config(cluster_env)
+        webui_map = _load_webui_map(cluster_env)
+        host_map = {n.host: nid for nid, n in cfg.nodes.items()}
 
-    telem_df = load_telemetry_df("local", repo_dir, cluster_env)
-    run_files = sorted((repo_dir / "data" / "hibench" / "runs").glob("*.json"))
-    all_tasks: list[dict[str, Any]] = []
-    run_meta_rows: list[dict[str, Any]] = []
+        telem_df = load_telemetry_df("local", repo_dir, cluster_env)
+        run_files = sorted((repo_dir / "data" / "hibench" / "runs").glob("*.json"))
+        all_tasks: list[dict[str, Any]] = []
+        run_meta_rows = []
 
-    for rf in run_files:
-        meta = json.loads(rf.read_text(encoding="utf-8"))
-        if int(meta.get("exit_code", 1)) != 0:
-            continue
-        run_meta_rows.append(meta)
-        all_tasks.extend(parse_event_log(meta, webui_map, host_map))
+        for rf in run_files:
+            meta = json.loads(rf.read_text(encoding="utf-8"))
+            if int(meta.get("exit_code", 1)) != 0:
+                continue
+            run_meta_rows.append(meta)
+            all_tasks.extend(parse_event_log(meta, webui_map, host_map))
 
-    if not all_tasks:
-        raise RuntimeError("No completed HiBench runs found in data/hibench/runs.")
+        if not all_tasks:
+            raise RuntimeError("No completed HiBench runs found in data/hibench/runs.")
 
-    tasks_df = pd.DataFrame(all_tasks)
-    joined_df = join_prelaunch_telemetry(
-        tasks_df,
-        telem_df,
-        window_s=15,
-        short_window_s=5,
-        node_ids=tuple(cfg.nodes.keys())[:2],  # type: ignore[arg-type]
-    )
-    joined_df = joined_df[joined_df["w15_sample_count"] > 0].reset_index(drop=True)
+        tasks_df = pd.DataFrame(all_tasks)
+        joined_df = join_prelaunch_telemetry(
+            tasks_df,
+            telem_df,
+            window_s=15,
+            short_window_s=5,
+            node_ids=tuple(cfg.nodes.keys())[:2],  # type: ignore[arg-type]
+        )
+        joined_df = joined_df[joined_df["w15_sample_count"] > 0].reset_index(drop=True)
 
-    # Calibrate stage baselines strictly from each HiBench workload's clean (none) run
+    # Calibrate stage baselines from clean (none) runs using (workload, size, stage_idx, stage_name)
+    # with stage_name fallback so iterative stage-count shifts (e.g. KMeans) never misalign bytes.
     clean_nk = joined_df[(joined_df["interference"] == "none") & (joined_df["killed"] == 0) & (joined_df["failed"] == 0)]
-    baselines: dict[str, dict[str, float]] = {}
+    by_both: dict[tuple[str, str, int, str], dict[str, float]] = {}
+    by_name: dict[tuple[str, str, str], dict[str, float]] = {}
+    by_idx: dict[tuple[str, str, int], dict[str, float]] = {}
+    for (wl, sz, sidx, sname), grp in clean_nk.groupby(["workload", "size", "stage_idx", "stage_name"]):
+        by_both[(str(wl), str(sz), int(sidx), str(sname))] = {
+            "clean_baseline_ms": max(float(grp["duration_ms"].median()), 1.0),
+            "clean_median_bytes": float(grp["bytes_total"].median()),
+        }
+    for (wl, sz, sname), grp in clean_nk.groupby(["workload", "size", "stage_name"]):
+        by_name[(str(wl), str(sz), str(sname))] = {
+            "clean_baseline_ms": max(float(grp["duration_ms"].median()), 1.0),
+            "clean_median_bytes": float(grp["bytes_total"].median()),
+        }
     for (wl, sz, sidx), grp in clean_nk.groupby(["workload", "size", "stage_idx"]):
-        key = f"{wl}|{sz}|stage_{int(sidx)}"
-        baselines[key] = {
+        by_idx[(str(wl), str(sz), int(sidx))] = {
             "clean_baseline_ms": max(float(grp["duration_ms"].median()), 1.0),
             "clean_median_bytes": float(grp["bytes_total"].median()),
         }
 
     norm_durs, ratios, labels, base_durs, nfs = [], [], [], [], []
     for row in joined_df.to_dict(orient="records"):
-        key = f"{row['workload']}|{row['size']}|stage_{int(row['stage_idx'])}"
-        binfo = baselines.get(key)
-        if binfo is None:
-            cand = [v for k, v in baselines.items() if k.startswith(f"{row['workload']}|{row['size']}|")]
-            binfo = cand[0] if cand else {"clean_baseline_ms": max(float(row["duration_ms"]), 1.0), "clean_median_bytes": float(row["bytes_total"])}
+        wl, sz, sidx, sname = str(row["workload"]), str(row["size"]), int(row["stage_idx"]), str(row.get("stage_name", ""))
+        binfo = (
+            by_both.get((wl, sz, sidx, sname))
+            or by_name.get((wl, sz, sname))
+            or by_idx.get((wl, sz, sidx))
+            or {"clean_baseline_ms": max(float(row["duration_ms"]), 1.0), "clean_median_bytes": float(row["bytes_total"])}
+        )
         base_ms = binfo["clean_baseline_ms"]
         base_bytes = binfo["clean_median_bytes"]
         nf = (float(row["bytes_total"]) / base_bytes) if (base_bytes > 0 and float(row["bytes_total"]) > 0) else 1.0
@@ -126,8 +155,12 @@ def main() -> None:
     df["pred_prob_lgbm"] = np.clip(lgbm_bundle["model"].predict_proba(X_lgb)[:, 1], 0.0, 1.0)
     df["pred_prob_lgbm_other"] = np.clip(lgbm_bundle["model"].predict_proba(X_lgb_other)[:, 1], 0.0, 1.0)
 
-    gen_reg = dur_bundle["general_reg"]
-    strag_reg = dur_bundle["straggler_reg"]
+    gen_reg = dur_bundle.get("q50_reg") or dur_bundle["general_reg"]
+    strag_reg = dur_bundle.get("q75_strag_reg") or dur_bundle["straggler_reg"]
+    if "q50_reg" in dur_bundle and "dur_feature_columns" in dur_bundle:
+        q_cols = dur_bundle["dur_feature_columns"]
+        X_dur, _ = build_duration_feature_matrix(df, fit_columns=q_cols)
+        X_dur_other, _ = build_duration_feature_matrix(other_df, fit_columns=q_cols)
     base_all = df["clean_baseline_ms"].to_numpy() * df["norm_factor"].to_numpy()
     est_self_ratio = np.clip(np.exp(gen_reg.predict(X_dur)), 0.25, 25.0)
     est_other_ratio = np.clip(np.exp(gen_reg.predict(X_dur_other)), 0.25, 25.0)
@@ -150,6 +183,19 @@ def main() -> None:
     df["est_cost_if_other_s"] = np.round(np.minimum(d_strag_other_s, d_self_s), 4)
     df["lgbm_est_saving_s"] = np.round(df["pred_prob_lgbm"].to_numpy() * np.maximum(0.0, d_strag_self_s - d_other_s), 4)
     df["lgbm_est_saving_if_other_s"] = np.round(df["pred_prob_lgbm_other"].to_numpy() * np.maximum(0.0, d_strag_other_s - d_self_s), 4)
+
+    conformal_cal = dur_bundle.get("conformal_calibrator")
+    if conformal_cal is not None:
+        c_self = conformal_cal.score_batch(df["pred_prob_straggler"].to_numpy(), d_other_s, d_strag_self_s, base_all / 1000.0)
+        c_other = conformal_cal.score_batch(df["pred_prob_other"].to_numpy(), d_self_s, d_strag_other_s, base_all / 1000.0)
+        df["conformal_saving_s"] = np.round(c_self["conformal_saving_s"], 4)
+        df["conformal_cost_s"] = np.round(c_self["conformal_cost_s"], 4)
+        df["conformal_saving_if_other_s"] = np.round(c_other["conformal_saving_s"], 4)
+        df["conformal_cost_if_other_s"] = np.round(c_other["conformal_cost_s"], 4)
+        cl_self = conformal_cal.score_batch(df["pred_prob_lgbm"].to_numpy(), d_other_s, d_strag_self_s, base_all / 1000.0)
+        cl_other = conformal_cal.score_batch(df["pred_prob_lgbm_other"].to_numpy(), d_self_s, d_strag_other_s, base_all / 1000.0)
+        df["lgbm_conformal_saving_s"] = np.round(cl_self["conformal_saving_s"], 4)
+        df["lgbm_conformal_saving_if_other_s"] = np.round(cl_other["conformal_saving_s"], 4)
 
     out_dir = repo_dir / "data" / "hibench"
     df.to_parquet(out_dir / "hibench_tasks.parquet", index=False)
@@ -181,6 +227,8 @@ def main() -> None:
         ("proposed_proactive", 2.00, "after_pending", False, "proposed_xgb_lam_2.00"),
         ("proposed_proactive", 1.50, "after_pending", True, "proposed_lgbm_lam_1.50"),
         ("proposed_proactive", 2.00, "after_pending", True, "proposed_lgbm_lam_2.00"),
+        ("proposed_conformal", 0.80, "after_pending", False, "proposed_conformal_lam_0.80"),
+        ("proposed_conformal", 1.50, "after_pending", False, "proposed_conformal_lam_1.50"),
     ]
     replay_rows = []
     for pol, lam, mode, use_lgb, label in policies:
@@ -193,6 +241,17 @@ def main() -> None:
             res = simulate_run(r_in, policy=pol, lam=lam, proactive_priority=mode)
             replay_rows.append({
                 "policy": label,
+                "workload": meta["workload"],
+                "interference": meta["interference"],
+                **res,
+            })
+    for budget_pct in (5, 10, 15):
+        ctrl = WasteBudgetController(budget_ratio=budget_pct / 100.0, lam_init=1.50)
+        for rt, rdf in off_df.groupby("run_tag"):
+            meta = rdf.iloc[0]
+            res = simulate_run(rdf, policy="proposed_budget", lam=ctrl.lam, proactive_priority="after_pending", budget_ctrl=ctrl)
+            replay_rows.append({
+                "policy": f"proposed_budget_{budget_pct}pct",
                 "workload": meta["workload"],
                 "interference": meta["interference"],
                 **res,
@@ -212,7 +271,7 @@ def main() -> None:
     )
 
     summary = {
-        "total_runs": len(run_meta_rows),
+        "total_runs": len(run_meta_rows) if run_meta_rows else int(df["run_tag"].nunique()),
         "live_runs": [
             {
                 "run_tag": m["run_tag"],

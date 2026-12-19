@@ -2,7 +2,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/cluster.env"
+source "$SCRIPT_DIR/common.sh"
+
+# Optional override: ./setup_spark.sh --role worker
+if [ "${1:-}" = "--role" ] && [ -n "${2:-}" ]; then
+  NODE_ROLE="$2"
+  if [ "$NODE_ROLE" = "worker" ]; then
+    SPARK_LOCAL_IP="${NODE2_HOST}"
+    SYSTEM_CPUS="$(_clamp_cpus "${NODE2_SYSTEM_CPUS:-$SYSTEM_CPUS}")"
+  else
+    NODE_ROLE="main"
+    SPARK_LOCAL_IP="${NODE1_HOST}"
+    SYSTEM_CPUS="$(_clamp_cpus "${NODE1_SYSTEM_CPUS:-$SYSTEM_CPUS}")"
+  fi
+fi
 
 export JAVA_HOME
 
@@ -26,7 +39,7 @@ if [ ! -d "$SPARK_HOME/bin" ]; then
   tar -xzf "$TARBALL_PATH" -C "$BIGDATA_ROOT"
 fi
 
-# Create Python 3.11 venv on WSL2 ext4 and install pyspark matching SPARK_VERSION
+# Create Python 3.11 venv on Linux/WSL2 ext4 and install pyspark matching SPARK_VERSION
 export PATH="$HOME/.local/bin:$PATH"
 VENV_DIR="$BIGDATA_ROOT/venv"
 if [ ! -x "$VENV_DIR/bin/python" ]; then
@@ -38,20 +51,31 @@ if ! "$VENV_DIR/bin/python" -c "import pyspark; assert pyspark.__version__ == '$
   uv pip install --python "$VENV_DIR/bin/python" "pyspark==$SPARK_VERSION"
 fi
 
-echo "Configuring Spark in $SPARK_HOME/conf..."
+echo "Configuring Spark in $SPARK_HOME/conf (mode=${CLUSTER_MODE}, role=${NODE_ROLE}, local_ip=${SPARK_LOCAL_IP})..."
 cat > "$SPARK_HOME/conf/spark-env.sh" <<EOF
 #!/usr/bin/env bash
 export JAVA_HOME="${JAVA_HOME}"
 export HADOOP_CONF_DIR="${HADOOP_CONF_DIR}"
 export SPARK_LOCAL_IP="${SPARK_LOCAL_IP}"
+export SPARK_PUBLIC_DNS="${SPARK_LOCAL_IP}"
 export SPARK_MASTER_HOST="${SPARK_MASTER_HOST}"
 export SPARK_MASTER_PORT="${SPARK_MASTER_PORT}"
 export SPARK_MASTER_WEBUI_PORT="${SPARK_MASTER_WEBUI_PORT}"
 export SPARK_LOCAL_DIRS="${SPARK_LOCAL_DIR}"
-export PYSPARK_PYTHON="${VENV_DIR}/bin/python"
+export PATH="${VENV_DIR}/bin:\$PATH"
+export PYSPARK_PYTHON="python3.11"
 export PYSPARK_DRIVER_PYTHON="${VENV_DIR}/bin/python"
 EOF
 chmod +x "$SPARK_HOME/conf/spark-env.sh"
+
+DRIVER_NET_CONFS=""
+if [ "${CLUSTER_MODE:-pseudo}" = "two_node" ]; then
+  DRIVER_NET_CONFS=$(cat <<EOF
+spark.driver.host                ${MAIN_HOST}
+spark.driver.bindAddress         0.0.0.0
+EOF
+)
+fi
 
 cat > "$SCRIPT_DIR/spark-defaults.conf" <<EOF
 # Generated from cluster.env — edit cluster.env and re-run setup_spark.sh
@@ -66,7 +90,14 @@ spark.local.dir                  ${SPARK_LOCAL_DIR}
 spark.scheduler.minRegisteredResourcesRatio      1.0
 spark.scheduler.maxRegisteredResourcesWaitingTime 60s
 spark.speculation                false
+${DRIVER_NET_CONFS}
 EOF
 cp "$SCRIPT_DIR/spark-defaults.conf" "$SPARK_HOME/conf/spark-defaults.conf"
+
+if [ "${CLUSTER_MODE:-pseudo}" = "two_node" ] && [ "${NODE2_HOST:-}" != "WORKER_LAPTOP_IP" ]; then
+  printf "%s\n%s\n" "${NODE1_HOST}" "${NODE2_HOST}" > "$SPARK_HOME/conf/workers"
+else
+  printf "%s\n" "${NODE1_HOST}" > "$SPARK_HOME/conf/workers"
+fi
 
 "$SPARK_HOME/bin/spark-submit" --version
