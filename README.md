@@ -112,16 +112,20 @@ Full methodology, significance tests, and figures are in [`report/final_report.m
 - Zero-shot frozen `lgbm_full` reached **ROC-AUC `0.8999`** / **PR-AUC `0.7351`** on unseen `terasort`, `sql_join`, `ml_kmeans`, and `pagerank` runs.
 
 ### Physical Two-Laptop Verification (`CLUSTER_MODE="two_node"`)
-- **Cluster check:** `hdfs.sh status` confirmed **`Live datanodes (2)`** (`dfs.replication=2`), `spark.sh status` confirmed **`2` ALIVE workers** (`8` cores / `6,144 MB`), and `cluster/smoke_test.py` completed **`16/16` tasks** in `4.69 s` across both laptops (`12` on `n1` `172.16.71.18`, `4` on `n2` `172.16.71.100`).
-- **Live two-node `wordcount small` (`spec=off`) runs with remote SSH `1.0 Hz` telemetry & interference (`3m 58s` total):**
+- **Cluster check:** `hdfs.sh status` confirmed **`Live datanodes (2)`** (`dfs.replication=2`, `fsck` `HEALTHY`), `spark.sh status` confirmed **`2` ALIVE workers** (`8` cores / `6,144 MB`), and `cluster/smoke_test.py` completed **`16/16` tasks** in `4.69 s` across both laptops (`12` on `n1` `172.16.71.18`, `4` on `n2` `172.16.71.100`).
+- **Live two-node `wordcount small` (`spec=off`) runs across clean, CPU, disk, `tc netem`, and DataNode kill (`n2` = `172.16.71.100`):**
 
-| Run | Interference on `n2` | `wall_s` | `workload_s` | `n1` tasks / med / max | `n2` tasks / med / max |
-|---|---|---:|---:|---|---|
-| `r01_2n` | `none` | `43.264 s` | `13.880 s` | `64` / `377.5 ms` / `1,778 ms` | `9` / `3,811.0 ms` / `4,814 ms` |
-| `r02_2n` | `cpu_contend` | `43.340 s` | `6.902 s` | `69` / `152.0 ms` / `1,351 ms` | `4` / `4,464.5 ms` / `4,567 ms` |
-| `r03_2n` | `disk_contend` | `35.965 s` | `9.734 s` | `50` / `341.0 ms` / `1,622 ms` | `23` / `928.0 ms` / `4,504 ms` |
+| Run | Condition on `n2` | `wall_s` | `workload_s` | `n1` tasks / med / max | `n2` tasks / med / max | Key Signal / Outcome |
+|---|---|---:|---:|---|---|---|
+| `r01_2n` | `none` | `43.264 s` | `13.880 s` | `64` / `377.5 ms` / `1,778 ms` | `9` / `3,811.0 ms` / `4,814 ms` | Clean baseline (`n2` ~`10×` slower hardware) |
+| `r02_2n` | `cpu_contend` | `43.340 s` | `6.902 s` | `69` / `152.0 ms` / `1,351 ms` | `4` / `4,464.5 ms` / `4,567 ms` | `n2` `cpu_busy=99.98%`; `n1` absorbed `69/73` |
+| `r03_2n` | `disk_contend` | `35.965 s` | `9.734 s` | `50` / `341.0 ms` / `1,622 ms` | `23` / `928.0 ms` / `4,504 ms` | `n2` `disk_busy=1,002.2 ms/s`, `18.4 MB/s` write |
+| `r04_netem_2n` | `tc netem` (`50ms±15ms`, `2%` loss) | `47.576 s` | `10.349 s` | `47` / `451.0 ms` / `1,608 ms` | `26` / `1,000.5 ms` / `3,035 ms` | Output shuffle median **`3.7×–8.1×`** (`306.5 ms`) |
+| `dnkill_2n` | `datanode_kill` (stopped at `05:46:34Z`) | `42.274 s` | `5.869 s` | `69` / `145.0 ms` / `1,506 ms` | `4` / `3,163.0 ms` / `3,178 ms` | **`0` failed tasks**; read from `n1` replica (`rep=2`) |
 
-*(Note: on real heterogeneous hardware, `n2` was ~`10×` slower per task even in the clean run, so `r02_2n` finished faster overall when `n1` absorbed `69/73` tasks.)*
+![Two-Node Task and Stage Profile](report/figures/two_node_task_and_stage_profile.png)
+
+![Two-Node Telemetry Signals](report/figures/two_node_telemetry_signals.png)
 
 ---
 
@@ -192,4 +196,4 @@ Full methodology, significance tests, and figures are in [`report/final_report.m
 - [x] Cost-aware cloning policy + validated discrete-event replay simulator + $\lambda$ Pareto sweep
 - [x] Baseline comparisons (`spark_default`, `spark_tuned`, `base_paper`, `cbase_reactive`), significance tests, figures & report
 - [x] Live placement/speculation approximation (`live_controller.py`) and FastAPI/Streamlit dashboards
-- [x] Physical two-laptop deployment (`CLUSTER_MODE="two_node"`, `dfs.replication=2`, `Live datanodes (2)`, `2` Spark workers, `smoke_test.py` `16/16` tasks, remote SSH telemetry, and `none` / `cpu_contend` / `disk_contend` experiments; `tc netem` and DataNode-kill fault-tolerance demo scripted in runbook)
+- [x] Physical two-laptop deployment (`CLUSTER_MODE="two_node"`, `dfs.replication=2`, `Live datanodes (2)`, `2` Spark workers, `smoke_test.py` `16/16` tasks, remote SSH telemetry, `cpu_contend` / `disk_contend` / `tc netem` interference, and live DataNode-kill fault-tolerance demo)

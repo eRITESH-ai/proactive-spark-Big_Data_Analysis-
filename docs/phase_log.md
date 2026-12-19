@@ -363,6 +363,19 @@ This log tracks every step taken across phases — including failures, root caus
    - **Multi-User `PYSPARK_PYTHON` Fix (`cluster/setup_spark.sh`):** Hardcoding `PYSPARK_PYTHON="${VENV_DIR}/bin/python"` caused Worker `n2` (`e_ritesh`) to fail with `No such file or directory` for `/home/vilasith/bigdata/venv/bin/python`. Updated `setup_spark.sh` to prepend `${VENV_DIR}/bin` to `PATH` and set `PYSPARK_PYTHON="python3.11"` so each laptop resolves its own `~/bigdata/venv/bin/python3.11`.
    - **Verified Checkpoint:** `hdfs.sh status` showed `Live datanodes (2)`, `spark.sh status` showed `aliveworkers: 2` (`8` cores, `6144` MB), and `spark-submit cluster/smoke_test.py` completed `16/16` tasks across both `172.16.71.18` (`12` tasks) and `172.16.71.100` (`4` tasks).
 
+4. **Two-Laptop Experiment Suite, Network `tc netem`, DataNode-Kill Demo & Separate Figures (2026-12-19)**
+   - **Fixed two remaining two-node pipeline bugs:**
+     - Fixed `&& ... &` bash precedence in `run_experiment.sh`, `run_hibench.sh`, and `run_live_demo.sh` (`; setsid ...` so SSH returns immediately instead of holding stdout/stderr open).
+     - Enabled `dfs.permissions.enabled=false` in `setup_hdfs.sh` (`two_node` mode) + `hdfs dfs -chmod -R 777 /telemetry /spark-logs` so `e_ritesh` can write `n2` telemetry to HDFS.
+     - Fixed `telemetry/collector.py` (`upload_to_hdfs` runs `hdfs dfs -put -f` from `local_path.parent` using basename) for spaces in OneDrive paths, and updated `experiments/inspect_run.py` to use `load_cluster_config()`.
+   - **Five live two-laptop runs (`wordcount small`, `spec=off`, `n2 = 172.16.71.100`):**
+     - `r01_2n` (`none`): `wall_s=43.264`, `workload_s=13.880` (`n1`: `64` tasks, med `377.5 ms`; `n2`: `9` tasks, med `3,811.0 ms`).
+     - `r02_2n` (`cpu_contend`): `wall_s=43.340`, `workload_s=6.902` (`n2` `cpu_busy=99.98%`; `n1`: `69` tasks, `n2`: `4` tasks).
+     - `r03_2n` (`disk_contend`): `wall_s=35.965`, `workload_s=9.734` (`n2` `disk_busy=1,002.16 ms/s`, `18.363 MB/s` write).
+     - `r04_netem_2n` (`tc netem delay 50ms 15ms loss 2%` on `eth0`): `wall_s=47.576`, `workload_s=10.349` (`n2` net throughput `0.539 -> 0.331 MB/s`, Output Shuffle Stage median jumped to `306.5 ms` / max `1,221 ms`).
+     - `dnkill_2n` (`DataNode 2` stopped at `05:46:34Z`, prior to `05:46:43Z–05:47:01Z` HDFS reads): `wall_s=42.274`, `workload_s=5.869`, `exit_code=0`, `0` failed tasks; restarted `DataNode 2` (`NumLiveDataNodes: 2`).
+   - **Generated separate two-node figures & updated docs:** Added `report/make_two_node_figures.py` generating `report/figures/two_node_task_and_stage_profile.png` and `report/figures/two_node_telemetry_signals.png`, and updated `report/final_report.md` and `README.md`.
+
 
 
 
